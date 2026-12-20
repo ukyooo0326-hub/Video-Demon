@@ -17,13 +17,17 @@ window.TV_ONNEN_ASSETS = {
     poses: {
       idle: 'assets/exorcist_idle.png',   // 待機（お札を構える）
       panic: 'assets/exorcist_panic.png', // ゲージ後半（焦る・怯む）。無ければ idle のまま
-      throw: 'assets/exorcist_throw.png', // お札を投げる瞬間（妨害の実装で使う）
+      throw: 'assets/exorcist_throw.png', // お札を投げる瞬間
+      spell: 'assets/exorcist_spell.png', // 術を使う（第5・6段階の予兆）。無ければ throw を使う
     },
     anchor: { x: 590, y: 1190 }, // 画像の「下辺の中央」を置く位置
     height: 560,                 // 背景上での画像の高さ（px）。幅は画像の縦横比から決まる
     clipY: 1146,                 // これより下は描かない（テーブルの奥に隠れる）。foreground を使うなら 2048 でOK
     panicAt: 0.6,                // ゲージがこの割合を超えたら panic ポーズ
-    ofudaFrom: { x: 430, y: 700 }, // お札が飛び出す位置（妨害の実装で使う）
+    ofudaFrom: { x: 430, y: 700 },   // お札が飛び出す位置（右手＝画面左の手）
+    ofudaFrom2: { x: 640, y: 990 },  // 両手投げ（第3段階）の2投目が飛び出す位置（左手）
+    spellCenter: { x: 590, y: 860 }, // 術の陣の中心（第5・6段階）
+    spellRadius: 300,                // 術の陣の半径。お札はこの円の上から飛び出す
   },
 
   // 手前に重ねる物（テーブルなど）：背景と同じ 1125×2048 で、手前の物以外は透明なPNG。無くてもOK
@@ -38,6 +42,6 @@ window.TV_ONNEN_ASSETS = {
     anchor: { x: 0.5, y: 0.3 },     // 画像の中で「手のひら」にあたる位置（0〜1）。ここがフチをつかむ位置に来る
   },
 
-  // お札（妨害の実装で使う）：背景が透明なPNG
+  // お札：背景が透明なPNG
   ofuda: 'assets/ofuda.png',
 };

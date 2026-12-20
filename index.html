@@ -147,7 +147,7 @@
   window.addEventListener('resize', resize);
 
   // ===== 音（WebAudio で合成：砂嵐とブラウン管のハム音） =====
-  let actx = null, master = null, noiseGain = null, humGain = null;
+  let actx = null, master = null, noiseGain = null, humGain = null, noiseBuf = null;
   let noiseLevel = -1, humLevel = -1, burstUntil = 0;
 
   function initAudio() {
@@ -161,6 +161,7 @@
     const buf = actx.createBuffer(1, len, actx.sampleRate);
     const d = buf.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    noiseBuf = buf;
     const src = actx.createBufferSource();
     src.buffer = buf; src.loop = true;
     const bp = actx.createBiquadFilter();
@@ -211,6 +212,7 @@
     crawlPhase = 0;
     startTime = performance.now();
     lastFrame = startTime;
+    resetOfuda(startTime);
   }
 
   function finishGame(t) {
@@ -221,6 +223,8 @@
     burstUntil = clearAt + 650;
     activePointers.clear();
     spaceDown = false;
+    ofudas = [];
+    stuck = null;
   }
 
   // ===== 入力 =====
@@ -234,30 +238,47 @@
     if (inRect(muteRect, px, py)) { toggleMute(); return; }
     if (state === 'playing') {
       activePointers.add(e.pointerId);
+      swipes.set(e.pointerId, { x: px, y: py });
+      if (stuck) tapFree(performance.now());
     } else if (inRect(buttonRect, px, py) && assetsPending === 0) {
       if (state === 'clear' && performance.now() - clearAt < 900) return; // 演出中は無視
       startGame();
     }
   });
-  const releasePointer = (e) => { activePointers.delete(e.pointerId); };
+  // 押したまま指（マウス）を動かすと、その分だけ自分が動く
+  window.addEventListener('pointermove', (e) => {
+    const st = swipes.get(e.pointerId);
+    if (!st || state !== 'playing') return;
+    const r = canvas.getBoundingClientRect();
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    dragPlayer(px - st.x, py - st.y);
+    st.x = px; st.y = py;
+  });
+  const releasePointer = (e) => { activePointers.delete(e.pointerId); swipes.delete(e.pointerId); };
   window.addEventListener('pointerup', releasePointer);
   window.addEventListener('pointercancel', releasePointer);
   window.addEventListener('contextmenu', (e) => e.preventDefault());
 
   window.addEventListener('keydown', (e) => {
     if (e.code === 'KeyM') { toggleMute(); return; }
+    if (MOVE_KEYS[e.code]) {
+      e.preventDefault();
+      moveKeys.add(e.code);
+      return;
+    }
     if (e.code !== 'Space' && e.code !== 'Enter') return;
     e.preventDefault();
     initAudio();
     if (e.repeat) return;
     if (state === 'playing') {
       if (e.code === 'Space') spaceDown = true;
+      if (stuck) tapFree(performance.now());
     } else if ((state === 'title' && assetsPending === 0) || (state === 'clear' && performance.now() - clearAt >= 900)) {
       startGame();
     }
   });
-  window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; });
-  window.addEventListener('blur', () => { spaceDown = false; activePointers.clear(); });
+  window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; moveKeys.delete(e.code); });
+  window.addEventListener('blur', () => { spaceDown = false; activePointers.clear(); moveKeys.clear(); });
 
   // ===== 更新 =====
   function update(now) {
@@ -265,7 +286,8 @@
     lastFrame = now;
     holding = state === 'playing' && isHolding();
 
-    if (state === 'playing' && holding) {
+    updateOfuda(now, dt);
+    if (state === 'playing' && holding && !stuck) {
       gauge += GAUGE_PER_SEC * dt;
       crawlPhase += GAUGE_PER_SEC * dt * (Math.PI * 2 / 14); // 100%で約7回這う
       if (gauge >= 100) {
@@ -273,7 +295,7 @@
         finishGame(now - overshootMs);
       }
     }
-    hairT += dt * (holding ? 2.6 : 1);
+    hairT += dt * (holding && !stuck ? 2.6 : 1);
 
     // ノイズの乱れ（ジジッ）
     if (now > glitchUntil && Math.random() < (holding ? 0.012 : 0.006) * (state === 'title' ? 1.5 : 1)) {
@@ -291,7 +313,7 @@
   // 画像素材は assets/config.js で指定する。見つからない画像は、その部分だけコードで描いた仮の絵を使う。
   const REF_W = 1125, REF_H = 2048;
   const CFG = window.TV_ONNEN_ASSETS || {};
-  const CFG_MAN = Object.assign({ poses: {}, anchor: { x: 590, y: 1190 }, height: 560, clipY: 1146, panicAt: 0.6, ofudaFrom: { x: 430, y: 700 } }, CFG.exorcist || {});
+  const CFG_MAN = Object.assign({ poses: {}, anchor: { x: 590, y: 1190 }, height: 560, clipY: 1146, panicAt: 0.6, ofudaFrom: { x: 430, y: 700 }, ofudaFrom2: { x: 640, y: 990 }, spellCenter: { x: 590, y: 860 }, spellRadius: 300 }, CFG.exorcist || {});
   const CFG_HANDS = Object.assign({ imageSide: 'right', width: 0.42, anchor: { x: 0.5, y: 0.3 } }, CFG.hands || {});
   const GLASS = Object.assign({ x0: 62, y0: 292, x1: 1066, y1: 1598 }, CFG.glass || {}, { r: 120 }); // ブラウン管のガラス部分
   const FOCUS = Object.assign({ x: 575, y: 900 }, CFG.focus || {});                                    // 這い出すときに寄っていく点
@@ -649,7 +671,10 @@
     }
 
     // 右腕（画面左）：お札を高く掲げる
-    const hx = 425 + tr * 0.6, hy = 768 - intensity * 35 + tr;
+    const th = manThrowState(now);
+    let hx = 425 + tr * 0.6, hy = 768 - intensity * 35 + tr;
+    hx = lerp(hx, 395, th.wind); hy = lerp(hy, 700, th.wind);      // 振りかぶる
+    hx = lerp(hx, 560, th.fwd); hy = lerp(hy, 860, th.fwd);        // 投げ下ろす
     // 垂れる袖
     const sr = c.createLinearGradient(420, 800, 510, 990);
     sr.addColorStop(0, '#cbc3af'); sr.addColorStop(1, '#8a8371');
@@ -658,7 +683,8 @@
     c.beginPath(); c.moveTo(455, 880); c.lineTo(hx + 8, hy + 22); c.stroke();
     // 腕の数珠
     for (let i = 0; i < 7; i++) { c.fillStyle = i % 2 ? '#4a2a18' : '#5c3520'; c.beginPath(); c.arc(hx - 4 + i * 5.5, hy + 40 - i * 1.5, 6.5, 0, Math.PI * 2); c.fill(); }
-    // お札
+    // お札（投げた直後は手に無い）
+    if (th.holdingOfuda) {
     c.save();
     c.translate(hx + 5, hy - 30); c.rotate(-0.14);
     c.fillStyle = '#e9dfc6'; c.fillRect(-17, -48, 34, 96);
@@ -667,6 +693,7 @@
     for (let i = 0; i < 6; i++) c.fillRect(-7 + rand(-1, 1) * 0, -40 + i * 13, 14 - (i % 2) * 5, 4 + (i % 3));
     c.fillStyle = '#9b2a20'; c.fillRect(-8, 26, 16, 14);
     c.restore();
+    }
     // 拳
     c.fillStyle = skin(hx - 18, hy, hx + 18, hy + 30);
     c.beginPath(); c.ellipse(hx + 6, hy + 10, 20, 24, -0.2, 0, Math.PI * 2); c.fill();
@@ -1216,7 +1243,8 @@
     drawButton('這い出る', H * 0.8);
     ctx.fillStyle = 'rgba(210,222,240,0.6)';
     ctx.font = `13px sans-serif`;
-    ctx.fillText('長押し（スペースキー）で這い出る', W / 2, H * 0.8 + 50);
+    ctx.fillText('長押しで這い出る・押したまま動かしてよける', W / 2, H * 0.8 + 50);
+    ctx.fillText('PC：スペースで這う・矢印キーでよける', W / 2, H * 0.8 + 68);
   }
 
   function drawPlayUI(now) {
@@ -1240,11 +1268,21 @@
     ctx.fillStyle = 'rgba(220,230,245,0.75)';
     ctx.font = `bold 13px ${MONO}`;
     ctx.fillText(`這い出し ${Math.floor(gauge)}%`, W / 2, y + 14);
+    // 段階（5段階）
+    ctx.fillStyle = 'rgba(220,230,245,0.6)';
+    ctx.font = `12px ${MINCHO}`;
+    ctx.textBaseline = 'top';
+    ctx.fillText(`第${'一二三四五六'[phaseIndex()]}段 ${PHASES[phaseIndex()].name}`, W / 2, H * 0.045 + Math.min(W, H) * 0.1 + 6);
+    drawPositionMap(now);
+    if (stuck) { drawStuckUI(now); return; }
+    ctx.textBaseline = 'bottom';
+    ctx.font = `14px ${MINCHO}`;
     if (!holding) {
       ctx.fillStyle = `rgba(220,230,245,${0.45 + Math.sin(now / 300) * 0.2})`;
-      ctx.font = `14px ${MINCHO}`;
-      ctx.textBaseline = 'bottom';
       ctx.fillText('長押しで這い出る', W / 2, y - 12);
+    } else if (now - startTime < 6000) {
+      ctx.fillStyle = 'rgba(220,230,245,0.55)';
+      ctx.fillText('押したまま動かしてお札をよける', W / 2, y - 12);
     }
   }
 
@@ -1259,8 +1297,485 @@
     ctx.textBaseline = 'middle';
     textGlow('這い出た', W / 2, H * 0.3, `bold ${Math.round(Math.min(W, H) * 0.08)}px ${MINCHO}`);
     textGlow(`${fmt(clearTime)}秒`, W / 2, H * 0.44, `bold ${Math.round(Math.min(W, H) * 0.15)}px ${MONO}`, '#eef3fa', 20);
+    textGlow(hits === 0 ? 'お札 0枚（完全回避）' : `お札 ${hits}枚`, W / 2, H * 0.53, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
     drawButton('もう一回', H * 0.72);
     ctx.globalAlpha = 1;
+  }
+
+  // ===== お札の妨害 =====
+  // 自分の位置は x, y とも -1〜1 の範囲を自由に動く（押したまま指を動かす／矢印キー・WASD）。
+  // お札は「放たれた瞬間に自分がいた位置」を狙う。届くまでに当たり判定の外へ逃げれば回避。
+  // 当たると貼り付いて動けなくなり（ゲージも止まる）、連打で振り払う。
+  // 這い出しゲージで6段階に分かれ、段階ごとに攻撃の種類が変わる。
+  const PHASES = [
+    // interval: 攻撃の間隔(秒) / windup: 予兆の長さ(ms) / taps: 振り払いに必要な連打数
+    { name: '片手',     interval: 2.6, windup: 450, taps: 8 },  // 1: 片手で単調に投げる
+    { name: '曲がる札', interval: 2.3, windup: 400, taps: 9 },  // 2: 速い札と、回転しながら曲がる遅い札
+    { name: '両手',     interval: 2.5, windup: 400, taps: 10 }, // 3: 両手で続けて投げる
+    { name: '瞬間移動', interval: 2.4, windup: 400, taps: 11 }, // 4: 投げた札が消えて目の前に現れる
+    { name: '術',       interval: 2.6, windup: 650, taps: 12 }, // 5: 術で複数枚を同時に飛ばす
+    { name: '包囲',     interval: 2.9, windup: 750, taps: 13 }, // 6: 1マスだけ空けて他を全部埋める
+  ];
+  const FIRST_THROW_MS = 1600;
+
+  let player = { x: 0, y: 0 }, pv = { x: 0, y: 0 }; // pv は見た目用のなめらかな位置
+  let ofudas = [];           // 飛んでいるお札
+  let launchQueue = [];      // 少し後に放つお札（両手投げの2投目など）
+  let nextThrowAt = 0, windupStart = 0, windupUntil = 0, windupKind = 'throw', windupPhase = 0;
+  let lastReleaseAt = -1e9, spellUntil = 0, curveNext = true;
+  let stuck = null;          // 貼り付いている間の状態
+  let freedAt = -1e9, freedRot = 0;
+  let hits = 0;
+  const swipes = new Map();  // pointerId → スワイプ開始位置
+
+  function phaseIndex() { return Math.min(PHASES.length - 1, Math.floor(gauge / (100 / PHASES.length))); }
+
+  function resetOfuda(now) {
+    player = { x: 0, y: 0 }; pv = { x: 0, y: 0 };
+    ofudas = []; launchQueue = []; stuck = null; hits = 0; curveNext = true;
+    nextThrowAt = now + FIRST_THROW_MS; windupUntil = 0; lastReleaseAt = -1e9; freedAt = -1e9; spellUntil = 0;
+  }
+
+  const MOVE_KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1], KeyA: [-1, 0], KeyD: [1, 0], KeyW: [0, -1], KeyS: [0, 1] };
+  const moveKeys = new Set();
+  const KEY_SPEED = 2.6;     // キーでの移動速度（範囲の幅 2 を約0.8秒で横断）
+  const HIT_R = { x: 0.36, y: 0.5 };   // お札の当たり判定（楕円の半径）
+  const WALL_R = { x: 0.72, y: 0.72 }; // 包囲のお札は大きめ（隙間に隠れられないように）
+
+  function dragPlayer(dx, dy) {
+    if (state !== 'playing' || stuck) return;
+    player.x = clamp(player.x + dx / (W * 0.33), -1, 1);
+    player.y = clamp(player.y + dy / (H * 0.2), -1, 1);
+  }
+
+  function hitTest(o) {
+    const r = o.kind === 'wall' ? WALL_R : HIT_R;
+    const dx = (player.x - o.cx) / r.x, dy = (player.y - o.cy) / r.y;
+    return dx * dx + dy * dy < 1;
+  }
+
+  function tapFree(now) {
+    if (!stuck) return;
+    stuck.taps++;
+    stuck.shake = 1;
+    sfx('tap');
+    if (stuck.taps >= stuck.need) {
+      freedAt = now; freedRot = stuck.rot;
+      stuck = null;
+      sfx('free');
+      nextThrowAt = Math.max(nextThrowAt, now + 1200);
+    }
+  }
+
+  function movePlayerByKeys(dt) {
+    if (state !== 'playing' || stuck || !moveKeys.size) return;
+    let vx = 0, vy = 0;
+    moveKeys.forEach((k) => { vx += MOVE_KEYS[k][0]; vy += MOVE_KEYS[k][1]; });
+    const len = Math.hypot(vx, vy);
+    if (!len) return;
+    player.x = clamp(player.x + vx / len * KEY_SPEED * dt, -1, 1);
+    player.y = clamp(player.y + vy / len * KEY_SPEED * dt, -1, 1);
+  }
+
+  function allCells() {
+    const cells = [];
+    for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) cells.push({ x, y });
+    return cells;
+  }
+  function dist(a, b) { return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
+
+  // 1枚目は自分の位置、2枚目以降はまわりに散らす。逃げ道の方向を1つ決めて、そこには投げない
+  function pickTargets(n) {
+    const out = [{ x: player.x, y: player.y }];
+    const escape = (Math.random() * 8) | 0;
+    const dirs = [0, 1, 2, 3, 4, 5, 6, 7].filter((d) => Math.min((d - escape + 8) % 8, (escape - d + 8) % 8) > 1);
+    dirs.sort(() => Math.random() - 0.5);
+    for (let i = 0; i < n - 1 && i < dirs.length; i++) {
+      const a = dirs[i] * Math.PI / 4;
+      out.push({ x: clamp(player.x + Math.cos(a) * 0.75, -1, 1), y: clamp(player.y + Math.sin(a) * 0.75, -1, 1) });
+    }
+    return out;
+  }
+
+  // 霊媒師の手元・術の円のどこからお札が出るか（ref座標）
+  function handFrom(which) { return which === 'L' ? CFG_MAN.ofudaFrom2 : CFG_MAN.ofudaFrom; }
+  function circleFrom(i, n) {
+    const a = -Math.PI / 2 + (i / n) * Math.PI * 2;
+    return { x: CFG_MAN.spellCenter.x + Math.cos(a) * CFG_MAN.spellRadius, y: CFG_MAN.spellCenter.y + Math.sin(a) * CFG_MAN.spellRadius * 0.8 };
+  }
+
+  // お札を1枚放つ。cell を省略すると、その瞬間の自分のマスを狙う
+  function launch(now, opts) {
+    const c = opts.cell || { x: player.x, y: player.y };
+    ofudas.push(Object.assign({
+      kind: 'normal', cx: c.x, cy: c.y, t0: now, flight: 1200, from: handFrom('R'),
+      spin: rand(-6, 6), done: false, hit: false, turned: false,
+    }, opts, { cx: c.x, cy: c.y }));
+  }
+
+  function release(now, sound = 'throw') {
+    lastReleaseAt = now;
+    sfx(sound);
+  }
+
+  // 予兆（振りかぶり・術の詠唱）が終わったら、段階に応じた攻撃を出す
+  function attack(now, pi) {
+    switch (pi) {
+      case 0: // 片手で単調に
+        launch(now, { flight: 1300 });
+        release(now);
+        break;
+      case 1: // 速い札と、回転しながら曲がる遅い札
+        if (curveNext) launch(now, { kind: 'curve', flight: 1650, spin: rand(0, 1) < 0.5 ? -16 : 16, bend: rand(0, 1) < 0.5 ? -1 : 1 });
+        else launch(now, { flight: 850 });
+        curveNext = Math.random() < 0.55 ? !curveNext : curveNext;
+        release(now);
+        break;
+      case 2: // 両手：右手のあと左手で、その時いるマスを狙う
+        launch(now, { flight: 1050 });
+        release(now);
+        launchQueue.push({ at: now + 420, fn: (t) => { launch(t, { flight: 1050, from: handFrom('L') }); release(t); } });
+        break;
+      case 3: // 瞬間移動：途中で消え、その時いるマスの目の前に現れる
+        launch(now, { kind: 'tele', flight: 1350 });
+        release(now);
+        break;
+      case 4: { // 術：複数枚を同時に
+        const ts = pickTargets(Math.random() < 0.5 ? 3 : 4);
+        ts.forEach((c, i) => launch(now, { cell: c, flight: 1150, from: circleFrom(i, ts.length) }));
+        spellUntil = now + 300;
+        release(now, 'spell');
+        break;
+      }
+      case 5: { // 包囲：1マスだけ空けて他を全部埋める（空きは2手以内で届くマス）
+        const safes = allCells().filter((c) => { const d = Math.hypot(c.x - player.x, c.y - player.y); return d > 0.6 && d < 1.6; });
+        const safe = safes[(Math.random() * safes.length) | 0];
+        const ts = allCells().filter((c) => !(c.x === safe.x && c.y === safe.y));
+        ts.forEach((c, i) => launch(now + i * 35, { kind: 'wall', cell: c, t0: now + i * 35, flight: 1500, from: circleFrom(i, ts.length) }));
+        spellUntil = now + 300;
+        release(now, 'spell');
+        break;
+      }
+    }
+  }
+
+  function updateOfuda(now, dt) {
+    movePlayerByKeys(dt);
+    const k = Math.min(1, dt * 20);
+    pv.x += (player.x - pv.x) * k;
+    pv.y += (player.y - pv.y) * k;
+    if (stuck) stuck.shake = Math.max(0, stuck.shake - dt * 6);
+    if (state !== 'playing') return;
+
+    const pi = phaseIndex();
+    const ph = PHASES[pi];
+    if (stuck) {
+      nextThrowAt = Math.max(nextThrowAt, now + 800); // 貼り付いている間は次を投げない
+    } else if (!windupUntil && now >= nextThrowAt) {
+      windupStart = now;
+      windupUntil = now + ph.windup;
+      windupPhase = pi;
+      windupKind = pi >= 4 ? 'spell' : 'throw';
+      showManPose(windupKind === 'spell' && IMG.man_spell ? 'spell' : 'throw', ph.windup + 300);
+      sfx(windupKind === 'spell' ? 'chant' : 'windup');
+    }
+    if (windupUntil && now >= windupUntil) {
+      windupUntil = 0;
+      attack(now, windupPhase);
+      nextThrowAt = now + ph.interval * 1000;
+    }
+    launchQueue = launchQueue.filter((q) => {
+      if (now < q.at) return true;
+      if (!stuck) { showManPose('throw', 300); q.fn(now); }
+      return false;
+    });
+
+    for (const o of ofudas) {
+      const t = (now - o.t0) / o.flight;
+      // 曲がる札：途中で今いるマスへ曲がってくる
+      if (o.kind === 'curve' && !o.turned && t >= 0.55) {
+        o.turned = true; o.turnAt = now; o.c0 = { x: o.cx, y: o.cy };
+        o.cx = player.x; o.cy = player.y;
+      }
+      // 瞬間移動：消えたあと、今いるマスの目の前に現れる
+      if (o.kind === 'tele' && !o.turned && t >= 0.42) {
+        o.turned = true; o.c0 = { x: o.cx, y: o.cy };
+        o.cx = player.x; o.cy = player.y;
+        sfx('teleport');
+      }
+      if (t >= 1 && !o.done) {
+        o.done = true;
+        if (hitTest(o)) {
+          o.hit = true;
+          hits++;
+          if (stuck) stuck.need += 3;
+          else stuck = { taps: 0, need: ph.taps, at: now, shake: 1, rot: rand(-0.25, 0.25) };
+          sfx('hit');
+          glitchUntil = now + 220;
+          glitchSlices = [{ y: rand(0, H * 0.5), h: H * 0.2, dx: rand(-30, 30) }, { y: rand(H * 0.5, H), h: H * 0.15, dx: rand(-30, 30) }];
+        } else {
+          sfx('pass');
+        }
+      }
+    }
+    ofudas = ofudas.filter((o) => !o.hit && (now - o.t0) / o.flight < 1.35);
+  }
+
+  // 霊媒師（コード描画）の投げる動き：windup で振りかぶり、release 後に前へ
+  function manThrowState(now) {
+    const wind = windupUntil && windupKind === 'throw' ? clamp((now - windupStart) / (windupUntil - windupStart), 0, 1) : 0;
+    const fwd = clamp(1 - (now - lastReleaseAt) / 350, 0, 1);
+    const holdingOfuda = now - lastReleaseAt > 600;
+    return { wind, fwd, holdingOfuda };
+  }
+
+  function refToScreen(p) { return [view.ox + p.x * view.s, view.oy + p.y * view.s]; }
+
+  // お札1枚を描く（画像があれば画像、無ければコードで描いた紙）
+  function drawOfudaShape(x, y, h, rot, alpha = 1, burn = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.globalAlpha *= alpha;
+    if (IMG.ofuda) {
+      const w = h * IMG.ofuda.naturalWidth / IMG.ofuda.naturalHeight;
+      ctx.drawImage(IMG.ofuda, -w / 2, -h / 2, w, h);
+    } else {
+      const w = h * 0.3;
+      const pg = ctx.createLinearGradient(-w / 2, -h / 2, w / 2, h / 2);
+      pg.addColorStop(0, '#efe6cf'); pg.addColorStop(1, '#d8cbab');
+      ctx.fillStyle = pg;
+      ctx.fillRect(-w / 2, -h / 2, w, h);
+      ctx.strokeStyle = 'rgba(110,90,60,0.5)'; ctx.lineWidth = Math.max(1, h * 0.006);
+      ctx.strokeRect(-w / 2, -h / 2, w, h);
+      // 墨の文字のような筆跡（読める文字ではない）
+      ctx.fillStyle = '#1d1712';
+      for (let i = 0; i < 7; i++) {
+        const yy = -h * 0.42 + i * h * 0.1;
+        ctx.fillRect(-w * 0.22, yy, w * 0.44, h * 0.018);
+        ctx.fillRect(-w * 0.04, yy - h * 0.02, w * 0.08, h * 0.07);
+        if (i % 2) ctx.fillRect(-w * 0.2, yy + h * 0.035, w * 0.16, h * 0.014);
+        else ctx.fillRect(w * 0.06, yy + h * 0.035, w * 0.16, h * 0.014);
+      }
+      ctx.fillStyle = '#a3261b';
+      ctx.fillRect(-w * 0.2, h * 0.3, w * 0.4, w * 0.4);
+      ctx.strokeStyle = 'rgba(240,220,200,0.6)'; ctx.lineWidth = Math.max(1, h * 0.004);
+      ctx.strokeRect(-w * 0.14, h * 0.3 + w * 0.06, w * 0.28, w * 0.28);
+    }
+    if (burn > 0) {
+      // 振り払ったときに燃え尽きる
+      ctx.globalCompositeOperation = 'source-atop';
+      ctx.fillStyle = `rgba(255,120,40,${burn * 0.8})`;
+      ctx.fillRect(-h, -h, h * 2, h * 2);
+      ctx.globalCompositeOperation = 'source-over';
+    }
+    ctx.restore();
+  }
+
+  function cellScreen(cx, cy) {
+    return [W / 2 + (cx - pv.x) * W * 0.42, H * 0.47 + (cy - pv.y) * H * 0.2];
+  }
+  function sizeAt(t) { return H * lerp(0.03, 0.62, Math.pow(Math.min(t, 1.3), 3)); }
+  function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+
+  // 術の円（霊媒師のまわりに浮かぶ紫の陣）
+  function drawSpellCircle(now, k) {
+    const [cx, cy] = refToScreen(CFG_MAN.spellCenter);
+    const r = CFG_MAN.spellRadius * view.s;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(1, 0.8);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = `rgba(170,90,255,${0.6 * k})`;
+    ctx.shadowColor = 'rgba(170,90,255,0.9)';
+    ctx.shadowBlur = 18;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.82, 0, Math.PI * 2); ctx.stroke();
+    ctx.rotate(now / 600);
+    for (let i = 0; i < 12; i++) {
+      ctx.rotate(Math.PI / 6);
+      ctx.fillStyle = `rgba(210,160,255,${0.7 * k})`;
+      ctx.fillRect(r * 0.86, -2, r * 0.1, 4);
+    }
+    ctx.restore();
+  }
+
+  // 飛んでいるお札の画面上の位置と大きさ
+  function ofudaScreen(o, t, L) {
+    const [fx, fy] = cellScreen(o.cx, o.cy);
+    if (t > 1) {
+      // 外れたお札は画面の外へ飛び去る
+      return { x: fx + (fx - W / 2) * (t - 1) * 4, y: fy + (fy - H * 0.47) * (t - 1) * 4 + (t - 1) * H * 0.3, h: sizeAt(t), show: true };
+    }
+    if (o.kind === 'tele' && o.turned) {
+      if (t < 0.62) return { show: false };
+      return { x: fx, y: fy, h: sizeAt(t), show: true };
+    }
+    let tx = fx, ty = fy;
+    if (o.kind === 'curve') {
+      if (o.turned) {
+        const [ax, ay] = cellScreen(o.c0.x, o.c0.y);
+        const m = smooth((t - 0.55) / 0.3);
+        tx = lerp(ax, fx, m); ty = lerp(ay, fy, m);
+      }
+    }
+    const e = t * t;
+    let x = lerp(L[0], tx, e), y = lerp(L[1], ty, e);
+    if (o.kind === 'curve') x += Math.sin(Math.PI * t) * W * 0.22 * o.bend; // 弧を描く
+    return { x, y, h: sizeAt(t), show: true };
+  }
+
+  function drawOfudas(now) {
+    // 予兆：振りかぶり中は手元が光る／術の詠唱中は陣が浮かぶ
+    if (windupUntil) {
+      const k = clamp((now - windupStart) / (windupUntil - windupStart), 0, 1);
+      if (windupKind === 'spell') drawSpellCircle(now, k);
+      else {
+        const [lx, ly] = refToScreen(CFG_MAN.ofudaFrom);
+        const r = H * (0.02 + k * 0.05);
+        const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, r);
+        g.addColorStop(0, `rgba(255,240,200,${0.5 * k})`);
+        g.addColorStop(1, 'rgba(255,200,120,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(lx - r, ly - r, r * 2, r * 2);
+      }
+    } else if (now < spellUntil) {
+      drawSpellCircle(now, (spellUntil - now) / 300);
+    }
+
+    const list = ofudas.map((o) => ({ o, t: (now - o.t0) / o.flight })).filter((e) => e.t > 0).sort((a, b) => a.t - b.t);
+    for (const { o, t } of list) {
+      // 瞬間移動の出現位置に、紫のゆらぎ（予兆）
+      if (o.kind === 'tele' && o.turned && t < 0.62) {
+        const [mx, my] = cellScreen(o.cx, o.cy);
+        const k = clamp((t - 0.42) / 0.2, 0, 1);
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.strokeStyle = `rgba(180,100,255,${0.3 + k * 0.5})`;
+        ctx.lineWidth = 2 + Math.random() * 2;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath(); ctx.ellipse(mx, my, H * 0.08 * (1.6 - k * 0.6), H * 0.16 * (1.6 - k * 0.6), 0, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+      // 消える瞬間のちらつき
+      if (o.kind === 'tele' && !o.turned && t > 0.32 && Math.random() < 0.5) continue;
+      const L = refToScreen(o.from);
+      const p = ofudaScreen(o, t, L);
+      if (!p.show) continue;
+      const spinRate = o.kind === 'curve' ? o.spin : o.spin * Math.max(0, 1 - t);
+      const rot = o.kind === 'curve' && t < 1 ? spinRate * t : spinRate + Math.sin(now / 60 + o.spin) * 0.08;
+      drawOfudaShape(p.x, p.y, p.h, rot);
+    }
+
+    // 振り払ったお札が燃えながら散る
+    const ft = (now - freedAt) / 450;
+    if (ft >= 0 && ft < 1) {
+      drawOfudaShape(W / 2, H * 0.47 - ft * H * 0.1, H * 0.62 * (1 + ft * 0.5), freedRot + ft * 0.6, 1 - ft, 1);
+    }
+
+    // 貼り付いたお札
+    if (stuck) {
+      const sx = (Math.random() - 0.5) * 16 * stuck.shake, sy = (Math.random() - 0.5) * 10 * stuck.shake;
+      const pulse = 0.5 + Math.sin(now / 120) * 0.15;
+      ctx.fillStyle = `rgba(120,10,10,${0.25 * pulse})`;
+      ctx.fillRect(0, 0, W, H);
+      ctx.save();
+      ctx.shadowColor = 'rgba(255,60,30,0.8)';
+      ctx.shadowBlur = 30;
+      drawOfudaShape(W / 2 + sx, H * 0.47 + sy, H * 0.62, stuck.rot + stuck.shake * 0.04);
+      ctx.restore();
+      // 連打するほど破れ目が増える
+      const tears = Math.floor((stuck.taps / stuck.need) * 6);
+      ctx.save();
+      ctx.translate(W / 2 + sx, H * 0.47 + sy);
+      ctx.rotate(stuck.rot);
+      ctx.strokeStyle = 'rgba(20,10,5,0.85)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < tears; i++) {
+        const yy = -H * 0.25 + i * H * 0.09;
+        ctx.beginPath();
+        ctx.moveTo(-H * 0.1, yy);
+        ctx.lineTo(-H * 0.03, yy + 8); ctx.lineTo(H * 0.02, yy - 6); ctx.lineTo(H * 0.1, yy + 4);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  // 位置の表示（小さな枠の中に、自分の位置と狙われている場所）
+  function drawPositionMap(now) {
+    const size = 46;
+    const x0 = W - size - 16, y0 = H - 46 - size - 22;
+    const mx = (x) => x0 + (x + 1) / 2 * size, my = (y) => y0 + (y + 1) / 2 * size;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x0 - 6, y0 - 6, size + 12, size + 12);
+    ctx.strokeStyle = 'rgba(220,230,245,0.25)'; ctx.lineWidth = 1;
+    ctx.strokeRect(x0 - 6, y0 - 6, size + 12, size + 12);
+    for (const o of ofudas) {
+      if (o.done || now < o.t0) continue;
+      const r = o.kind === 'wall' ? WALL_R : HIT_R;
+      ctx.fillStyle = `rgba(255,70,50,${0.35 + Math.sin(now / 60) * 0.15})`;
+      ctx.beginPath(); ctx.ellipse(mx(o.cx), my(o.cy), r.x / 2 * size, r.y / 2 * size, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#e3ebf6';
+    ctx.beginPath(); ctx.arc(mx(player.x), my(player.y), 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStuckUI(now) {
+    if (!stuck) return;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const s = 1 + stuck.shake * 0.08;
+    textGlow('連打で振り払え', W / 2, H * 0.84, `bold ${Math.round(22 * s)}px ${MINCHO}`, '#ffd9d0', 16);
+    const bw = Math.min(W * 0.5, 220), x = (W - bw) / 2, y = H * 0.84 + 22;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(x - 2, y - 2, bw + 4, 10);
+    ctx.fillStyle = '#ff7a5c'; ctx.fillRect(x, y, bw * (stuck.taps / stuck.need), 6);
+  }
+
+  // ===== 効果音（ノイズを加工して合成） =====
+  function sfx(type) {
+    if (!actx || !noiseBuf || muted) return;
+    const t = actx.currentTime;
+    const noise = (filterType, f0, f1, q, dur, gain, attack = 0.01) => {
+      const src = actx.createBufferSource();
+      src.buffer = noiseBuf;
+      const f = actx.createBiquadFilter();
+      f.type = filterType; f.Q.value = q;
+      f.frequency.setValueAtTime(f0, t);
+      f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(gain, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(f); f.connect(g); g.connect(master);
+      src.start(t, Math.random()); src.stop(t + dur + 0.05);
+    };
+    const tone = (oscType, f0, f1, dur, gain) => {
+      const o = actx.createOscillator();
+      o.type = oscType;
+      o.frequency.setValueAtTime(f0, t);
+      o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const g = actx.createGain();
+      g.gain.setValueAtTime(gain, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(master);
+      o.start(t); o.stop(t + dur + 0.05);
+    };
+    switch (type) {
+      case 'windup': noise('bandpass', 400, 900, 2, 0.4, 0.08, 0.2); break;
+      case 'throw': noise('bandpass', 900, 3200, 1.2, 0.3, 0.3); break;
+      case 'pass': noise('lowpass', 2500, 400, 1, 0.35, 0.18); break;
+      case 'move': noise('bandpass', 600, 1400, 1, 0.14, 0.07); break;
+      case 'hit': noise('bandpass', 1500, 500, 0.8, 0.25, 0.5, 0.005); tone('sine', 110, 40, 0.35, 0.5); break;
+      case 'tap': noise('highpass', 3000, 2000, 0.7, 0.05, 0.18, 0.003); break;
+      case 'chant': noise('bandpass', 200, 600, 6, 0.7, 0.12, 0.3); tone('sine', 140, 70, 0.7, 0.08); break;
+      case 'spell': noise('bandpass', 2500, 700, 1, 0.5, 0.35, 0.01); tone('sawtooth', 220, 110, 0.4, 0.05); break;
+      case 'teleport': noise('bandpass', 4000, 300, 3, 0.25, 0.25, 0.005); tone('sine', 900, 200, 0.2, 0.1); break;
+      case 'free': noise('bandpass', 3500, 600, 0.6, 0.45, 0.4, 0.005); tone('triangle', 300, 900, 0.25, 0.12); break;
+    }
   }
 
   // ===== 位置合わせ用の表示（index.html?debug） =====
@@ -1293,6 +1808,9 @@
     dot(FOCUS, '#0f0', 'focus');
     dot(CFG_MAN.anchor, '#f0f', 'exorcist.anchor');
     dot(CFG_MAN.ofudaFrom, '#f80', 'ofudaFrom');
+    dot(CFG_MAN.ofudaFrom2, '#f80', 'ofudaFrom2');
+    ctx.strokeStyle = '#a5f'; ctx.beginPath(); ctx.ellipse(CFG_MAN.spellCenter.x, CFG_MAN.spellCenter.y, CFG_MAN.spellRadius, CFG_MAN.spellRadius * 0.8, 0, 0, Math.PI * 2); ctx.stroke();
+    dot(CFG_MAN.spellCenter, '#a5f', 'spellCenter');
     ctx.restore();
     // 手の基準点（画面座標）
     [-1, 1].forEach((side) => {
@@ -1320,6 +1838,9 @@
     flick = 0.94 + Math.sin(now / 83) * 0.02 + (Math.random() - 0.5) * 0.05;
     const bob = state === 'playing' ? Math.sin(crawlPhase * 2) * H * 0.006 : 0;
     computeView(state === 'title' ? 0 : g, bob);
+    // 自分の位置（3×3）に合わせて部屋の見え方をずらす
+    view.ox -= pv.x * W * 0.2;
+    view.oy -= pv.y * H * 0.07;
 
     ctx.fillStyle = '#111416'; // 背景の下に余白が出たらテレビ本体の色で埋める
     ctx.fillRect(0, 0, W, H);
@@ -1338,6 +1859,7 @@
       drawHands(now);
       drawLipHair();
       drawHair(0.8 - g * 0.2);
+      drawOfudas(now);
       roughen();
       drawCRT(now, holding ? 0.3 : 0.22);
       drawPlayUI(now);
@@ -1353,9 +1875,11 @@
       drawClearUI(now);
     }
     drawMute();
-    if (DEBUG) drawDebug();
+    if (DEBUG && !/nooverlay/.test(location.search)) drawDebug();
     requestAnimationFrame(loop);
   }
+  // テスト・調整用（?debug のときだけ）
+  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; } };
   resize();
   requestAnimationFrame(loop);
 })();
