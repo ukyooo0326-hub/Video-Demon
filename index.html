@@ -68,8 +68,7 @@
   function resize() {
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     H = window.innerHeight;
-    // 縦長の画（9:16強）に合わせる。横長の画面では左右を黒帯にする
-    W = Math.min(window.innerWidth, Math.round(H * 1125 / 2048));
+    W = window.innerWidth; // 横画面前提（縦向きのときは「横にしてください」を表示）
     canvas.style.width = W + 'px';
     canvas.width = Math.round(W * DPR);
     canvas.height = Math.round(H * DPR);
@@ -77,7 +76,7 @@
 
     lowCanvas = document.createElement('canvas');
     lowCanvas.width = Math.max(160, Math.round(W / 1.8));
-    lowCanvas.height = Math.max(280, Math.round(H / 1.8));
+    lowCanvas.height = Math.max(160, Math.round(H / 1.8));
     lowCtx = lowCanvas.getContext('2d');
     bgCanvas = null; // 背景を新しいサイズで描き直す
 
@@ -119,6 +118,7 @@
     for (let i = 0; i < 46; i++) {
       lipHair.push({ x: rand(0.18, 0.82), w: rand(0.8, 3), alpha: rand(0.5, 0.95), bend: rand(-30, 30), top: rand(-14, 6), phase: rand(0, 6) });
     }
+    const HW = Math.min(W, H * 1.8), HX = (W - HW) / 2; // 髪はテレビの中央付近に
     const n = 44;
     for (let i = 0; i < n; i++) {
       const sideStrand = Math.random() < 0.82;
@@ -126,11 +126,11 @@
       if (sideStrand) {
         const left = Math.random() < 0.5;
         const t = Math.pow(Math.random(), 1.6) * 0.36;
-        x = left ? W * (t * 0.55 - 0.04) : W * (1.04 - t * 0.55);
+        x = HX + (left ? HW * (t * 0.55 - 0.04) : HW * (1.04 - t * 0.55));
       } else {
-        x = rand(W * 0.25, W * 0.75);
+        x = HX + rand(HW * 0.25, HW * 0.75);
       }
-      const edge = Math.min(x, W - x) / (W / 2); // 0=端, 1=中央
+      const edge = Math.min(x - HX, HW - (x - HX)) / (HW / 2); // 0=端, 1=中央
       hair.push({
         x,
         len: sideStrand ? H * rand(0.35, 1.05) * (1 - edge * 0.6) : H * rand(0.04, 0.16),
@@ -236,25 +236,28 @@
     const r = canvas.getBoundingClientRect();
     const px = e.clientX - r.left, py = e.clientY - r.top;
     if (inRect(muteRect, px, py)) { toggleMute(); return; }
+    if (e.pointerType === 'touch') isTouch = true;
+    if (H > W) return; // 縦向きのときは操作しない
     if (state === 'playing') {
-      activePointers.add(e.pointerId);
-      swipes.set(e.pointerId, { x: px, y: py });
       if (stuck) tapFree(performance.now());
+      // 画面の左半分＝バーチャルスティック、右半分＝這う（長押し）・連打
+      if (px < W * 0.5 && !stick) stick = { id: e.pointerId, ox: px, oy: py, x: px, y: py };
+      else activePointers.add(e.pointerId);
     } else if (inRect(buttonRect, px, py) && assetsPending === 0) {
       if (state === 'clear' && performance.now() - clearAt < 900) return; // 演出中は無視
+      if (isTouch) tryLandscapeFullscreen();
       startGame();
     }
   });
-  // 押したまま指（マウス）を動かすと、その分だけ自分が動く
   window.addEventListener('pointermove', (e) => {
-    const st = swipes.get(e.pointerId);
-    if (!st || state !== 'playing') return;
+    if (!stick || stick.id !== e.pointerId) return;
     const r = canvas.getBoundingClientRect();
-    const px = e.clientX - r.left, py = e.clientY - r.top;
-    dragPlayer(px - st.x, py - st.y);
-    st.x = px; st.y = py;
+    stick.x = e.clientX - r.left; stick.y = e.clientY - r.top;
   });
-  const releasePointer = (e) => { activePointers.delete(e.pointerId); swipes.delete(e.pointerId); };
+  const releasePointer = (e) => {
+    activePointers.delete(e.pointerId);
+    if (stick && stick.id === e.pointerId) stick = null;
+  };
   window.addEventListener('pointerup', releasePointer);
   window.addEventListener('pointercancel', releasePointer);
   window.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -278,7 +281,16 @@
     }
   });
   window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; moveKeys.delete(e.code); });
-  window.addEventListener('blur', () => { spaceDown = false; activePointers.clear(); moveKeys.clear(); });
+  window.addEventListener('blur', () => { spaceDown = false; activePointers.clear(); moveKeys.clear(); stick = null; });
+
+  // スマホでは開始時に全画面＋横向き固定を試す（対応していない端末では何もしない）
+  function tryLandscapeFullscreen() {
+    const el = document.documentElement;
+    if (document.fullscreenElement || !el.requestFullscreen) return;
+    el.requestFullscreen().then(() => {
+      if (screen.orientation && screen.orientation.lock) return screen.orientation.lock('landscape');
+    }).catch(() => {});
+  }
 
   // ===== 更新 =====
   function update(now) {
@@ -309,16 +321,18 @@
   }
 
   // ===== シーン（背景レイヤー＋コードで描く人物） =====
-  // 背景は「1125×2048 の座標系（ref座標）」で扱う。
+  // 背景は「2048×1152（16:9）の座標系（ref座標）」で扱う。
   // 画像素材は assets/config.js で指定する。見つからない画像は、その部分だけコードで描いた仮の絵を使う。
-  const REF_W = 1125, REF_H = 2048;
+  const REF_W = 2048, REF_H = 1152;
   const CFG = window.TV_ONNEN_ASSETS || {};
-  const CFG_MAN = Object.assign({ poses: {}, anchor: { x: 590, y: 1190 }, height: 560, clipY: 1146, panicAt: 0.6, ofudaFrom: { x: 430, y: 700 }, ofudaFrom2: { x: 640, y: 990 }, spellCenter: { x: 590, y: 860 }, spellRadius: 300 }, CFG.exorcist || {});
-  const CFG_HANDS = Object.assign({ imageSide: 'right', width: 0.42, anchor: { x: 0.5, y: 0.3 } }, CFG.hands || {});
-  const GLASS = Object.assign({ x0: 62, y0: 292, x1: 1066, y1: 1598 }, CFG.glass || {}, { r: 120 }); // ブラウン管のガラス部分
-  const FOCUS = Object.assign({ x: 575, y: 900 }, CFG.focus || {});                                    // 這い出すときに寄っていく点
+  const CFG_MAN = Object.assign({ poses: {}, anchor: { x: 1045, y: 876 }, height: 450, clipY: 840, panicAt: 0.6, ofudaFrom: { x: 918, y: 484 }, ofudaFrom2: { x: 1086, y: 716 }, spellCenter: { x: 1046, y: 612 }, spellRadius: 240 }, CFG.exorcist || {});
+  const CFG_HANDS = Object.assign({ imageSide: 'right', size: 0.75, anchor: { x: 0.5, y: 0.3 } }, CFG.hands || {});
+  const GLASS = Object.assign({ x0: 250, y0: 90, x1: 1798, y1: 1040 }, CFG.glass || {}, { r: 110 }); // ブラウン管のガラス部分
+  const FOCUS = Object.assign({ x: 1040, y: 600 }, CFG.focus || {});                                    // 這い出すときに寄っていく点
   // コードで描く霊媒師の位置調整（画像の霊媒師を使うときは config.js の exorcist を使う）
   const MAN = { x: 0, y: 0, scale: 1, clipY: 1146 };
+  // コードで描く奥の壁の中身（襖・台所）と霊媒師は、元の縦長レイアウトの座標で描いて、この変換で横長の部屋に置く
+  function applyOld(c) { c.translate(811.2, 300); c.scale(0.8, 0.8); c.translate(-297, -470); }
   const DEBUG = /[?&]debug\b/.test(location.search);
 
   let bgCanvas = null;   // コードで描いた背景
@@ -366,8 +380,8 @@
   }
 
   // --- 和室の透視（奥の壁を基準に、床・側壁の点を求める） ---
-  const BWALL = { x0: 297, y0: 470, x1: 829, y1: 1160 };
-  const K = 0.527, ZB = 1 / K, MPX = 287; // 奥の壁での1m = 287px
+  const BWALL = { x0: 574, y0: 300, x1: 1474, y1: 852 };
+  const K = 0.581, ZB = 1 / K, MPX = 230; // 奥の壁での1m = 230px
   function tOf(v) { const z = ZB + (1 - ZB) * v; return (1 / z - K) / (1 - K); }
   function dScale(v) { const z = ZB + (1 - ZB) * v; return (1 / z) / K; }
   function floorPt(u, v) {
@@ -411,9 +425,29 @@
     c.lineWidth = 9; c.strokeStyle = '#241b14';
     [0.35, 0.8].forEach((s) => { const a = wallPt(-1, s, 0), b = wallPt(1, s, 0); c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke(); });
 
-    // 奥の壁：欄間の白壁・長押・襖・柱・台所
-    quad(c, [[BWALL.x0, BWALL.y0], [BWALL.x1, BWALL.y0], [BWALL.x1, 575], [BWALL.x0, 575]], '#b9b29e');
-    quad(c, [[BWALL.x0, 575], [BWALL.x1, 575], [BWALL.x1, 600], [BWALL.x0, 600]], '#3a2a1d');
+    // 奥の壁：欄間の白壁・長押
+    quad(c, [[BWALL.x0, BWALL.y0], [BWALL.x1, BWALL.y0], [BWALL.x1, 384], [BWALL.x0, 384]], '#b9b29e');
+    quad(c, [[BWALL.x0, 384], [BWALL.x1, 384], [BWALL.x1, 404], [BWALL.x0, 404]], '#3a2a1d');
+    // 左側：押入れの襖、右側：箪笥と白壁（横長にした分）
+    const fusN = (x0, x1) => {
+      const g = c.createLinearGradient(x0, 404, x1, 852);
+      g.addColorStop(0, '#cbc4b0'); g.addColorStop(1, '#a59e89');
+      c.fillStyle = g; c.fillRect(x0, 405, x1 - x0, 446);
+      c.strokeStyle = '#2b2018'; c.lineWidth = 5; c.strokeRect(x0 + 2, 406, x1 - x0 - 4, 444);
+      c.fillStyle = '#2a2420'; c.beginPath(); c.arc(x0 + 18, 640, 8, 0, Math.PI * 2); c.fill();
+    };
+    fusN(BWALL.x0, 693); fusN(693, 797);
+    quad(c, [[797, 384], [812, 384], [812, 852], [797, 852]], '#33251a');
+    c.fillStyle = '#aaa38d'; c.fillRect(1237, 404, 237, 448);
+    quad(c, [[1237, 384], [1252, 384], [1252, 852], [1237, 852]], '#33251a');
+    c.fillStyle = '#4a3423'; c.fillRect(1290, 600, 150, 252);
+    c.strokeStyle = 'rgba(20,12,6,0.7)'; c.lineWidth = 3;
+    for (let i = 0; i < 4; i++) { c.strokeRect(1294, 604 + i * 62, 142, 58); c.fillStyle = '#b09060'; c.fillRect(1356, 628 + i * 62, 18, 6); }
+    c.fillStyle = '#d8d0b8'; c.fillRect(1320, 470, 70, 95);
+    c.fillStyle = '#3b4350'; c.fillRect(1326, 476, 58, 40);
+    // 中央：元のレイアウトの襖2枚・柱・台所
+    c.save();
+    applyOld(c);
     // 襖2枚
     const fus = (x0, x1) => {
       const g = c.createLinearGradient(x0, 600, x1, 1160);
@@ -428,16 +462,16 @@
         c.beginPath(); c.ellipse(rand(x0 + 10, x1 - 10), rand(1000, 1150), rand(6, 30), rand(4, 14), rand(0, 3), 0, Math.PI * 2); c.fill();
       }
     };
-    fus(BWALL.x0, 470);
+    fus(297, 470);
     fus(470, 642);
     quad(c, [[642, 575], [662, 575], [662, 1160], [642, 1160]], '#33251a'); // 柱
 
     // 台所（奥、暖色の蛍光灯）
     c.save();
-    c.beginPath(); c.rect(662, 600, BWALL.x1 - 662, 560); c.clip();
+    c.beginPath(); c.rect(662, 600, 829 - 662, 560); c.clip();
     c.fillStyle = '#c9c2a8'; c.fillRect(662, 600, 170, 560);
     // 奥行き：床（フローリング）
-    quad(c, [[662, 1160], [BWALL.x1, 1160], [BWALL.x1, 1080], [690, 1080]], '#6b4a2e');
+    quad(c, [[662, 1160], [829, 1160], [829, 1080], [690, 1080]], '#6b4a2e');
     // 吊り戸棚
     c.fillStyle = '#ddd6c2'; c.fillRect(690, 640, 120, 85);
     c.strokeStyle = 'rgba(60,50,40,0.5)'; c.lineWidth = 2;
@@ -465,7 +499,8 @@
     c.restore();
     // 台所の入口の枠
     c.strokeStyle = '#3b2a1c'; c.lineWidth = 12;
-    c.strokeRect(668, 600, BWALL.x1 - 674, 560);
+    c.strokeRect(668, 600, 829 - 674, 560);
+    c.restore();
 
     // 左の壁：カレンダー・カーテン・コンセント
     quad(c, [[BWALL.x0, BWALL.y0], wallPt(-1, 1.3, 0), wallPt(-1, 1.3, 1), [BWALL.x0, BWALL.y1]], '#a49d88');
@@ -525,7 +560,7 @@
     blob(0.97, 0.82, 40, '#4a4c52');
 
     // 天井の蛍光灯からの光（中央がやや明るい）
-    const rl = c.createRadialGradient(560, 760, 40, 560, 900, 800);
+    const rl = c.createRadialGradient(1024, 520, 40, 1024, 620, 900);
     rl.addColorStop(0, 'rgba(230,225,200,0.14)');
     rl.addColorStop(1, 'rgba(0,0,0,0)');
     c.fillStyle = rl; c.fillRect(0, 0, REF_W, REF_H);
@@ -542,18 +577,25 @@
   function drawTVBezel(c) {
     c.save();
     c.beginPath();
-    c.rect(0, 175, REF_W, REF_H - 175);
+    c.rect(0, 0, REF_W, REF_H);
     rrect(c, GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0, GLASS.r);
-    const g = c.createLinearGradient(0, 175, 0, REF_H);
-    g.addColorStop(0, '#3a4549');
-    g.addColorStop(0.12, '#6f7e83');
-    g.addColorStop(0.5, '#62727a');
-    g.addColorStop(0.78, '#55636a');
-    g.addColorStop(0.87, '#262d30');
-    g.addColorStop(1, '#111416');
+    const g = c.createLinearGradient(0, 0, 0, REF_H);
+    g.addColorStop(0, '#3e4a4e');
+    g.addColorStop(0.1, '#6c7b80');
+    g.addColorStop(0.6, '#5f6f76');
+    g.addColorStop(0.92, '#4a575d');
+    g.addColorStop(1, '#262d30');
     c.fillStyle = g;
     c.fill('evenodd');
     c.restore();
+    // 左右のスピーカーの穴
+    c.fillStyle = 'rgba(10,12,14,0.55)';
+    [[70, 190], [REF_W - 190, REF_W - 70]].forEach(([x0, x1]) => {
+      for (let y = 300; y < 860; y += 22) { c.beginPath(); rrect(c, x0, y, x1 - x0, 9, 4); c.fill(); }
+    });
+    // 下の操作部
+    for (let i = 0; i < 4; i++) { c.fillStyle = '#1a1f22'; c.fillRect(1560 + i * 50, 1085, 30, 12); }
+    c.fillStyle = '#7a2a22'; c.beginPath(); c.arc(1500, 1091, 6, 0, Math.PI * 2); c.fill();
     // ガラスの縁の段差（ハイライトと影）
     c.save();
     c.beginPath(); rrect(c, GLASS.x0 - 18, GLASS.y0 - 18, GLASS.x1 - GLASS.x0 + 36, GLASS.y1 - GLASS.y0 + 36, GLASS.r + 18);
@@ -566,19 +608,15 @@
       c.beginPath(); rrect(c, GLASS.x0 + i * 8, GLASS.y0 + i * 8, GLASS.x1 - GLASS.x0 - i * 16, GLASS.y1 - GLASS.y0 - i * 16, GLASS.r);
       c.strokeStyle = `rgba(0,0,0,${0.22 - i * 0.03})`; c.lineWidth = 16; c.stroke();
     }
-    const gl = c.createLinearGradient(GLASS.x0, GLASS.y0, GLASS.x0 + 500, GLASS.y0 + 700);
+    const gl = c.createLinearGradient(GLASS.x0, GLASS.y0, GLASS.x0 + 700, GLASS.y0 + 500);
     gl.addColorStop(0, 'rgba(200,225,235,0.10)'); gl.addColorStop(1, 'rgba(200,225,235,0)');
-    c.fillStyle = gl; c.fillRect(GLASS.x0, GLASS.y0, 600, 800);
+    c.fillStyle = gl; c.fillRect(GLASS.x0, GLASS.y0, 800, 600);
     c.restore();
-    // 下部の操作部
-    c.fillStyle = 'rgba(0,0,0,0.35)';
-    c.fillRect(0, 1800, REF_W, 6);
-    for (let i = 0; i < 4; i++) { c.fillStyle = '#1a1f22'; c.fillRect(820 + i * 50, 1860, 30, 12); }
   }
 
   // ローテーブル（霊媒師より手前に描くので別レイヤー。背景画像を使う場合は描かない）
   function drawTable(c) {
-    const u0 = 0.2, u1 = 0.8, v0 = 0.36, v1 = 0.62, h = 0.34, th = 0.045;
+    const u0 = 0.3, u1 = 0.7, v0 = 0.36, v1 = 0.62, h = 0.34, th = 0.045;
     const leg = (u, v) => {
       const t = upPt(u, v, h - th), b = floorPt(u, v), w = 0.022 * MPX * dScale(v);
       c.fillStyle = '#20160f'; c.fillRect(t[0] - w / 2, t[1], w, b[1] - t[1]);
@@ -609,9 +647,10 @@
     const sway = Math.sin(now / 1400) * 4;
     const tr = intensity * (Math.sin(now / 37) * 2 + Math.sin(now / 23) * 1.5);
     c.save();
+    applyOld(c);
     c.translate(MAN.x, MAN.y);
     c.translate(575, 1146); c.scale(MAN.scale, MAN.scale); c.translate(-575, -1146);
-    c.beginPath(); c.rect(0, 0, REF_W, MAN.clipY); c.clip();
+    c.beginPath(); c.rect(-3000, -3000, 8000, MAN.clipY + 3000); c.clip();
     c.translate(sway, 0);
 
     const skin = (x0, y0, x1, y1) => { const g = c.createLinearGradient(x0, y0, x1, y1); g.addColorStop(0, '#9a7a62'); g.addColorStop(1, '#5e4636'); return g; };
@@ -749,10 +788,10 @@
   // 表示倍率：這い出しゲージに応じて FOCUS へ寄っていく
   function computeView(g, bob) {
     // 最初はブラウン管のフチ（左右）まで画面に収める
-    const s0 = Math.min(H / REF_H, W / (GLASS.x1 - GLASS.x0 + 240));
-    const ox0 = (W - REF_W * s0) / 2;
+    const s0 = Math.min(H / REF_H, W / REF_W); // 最初はテレビ全体が見える
+    const ox0 = (W - REF_W * s0) / 2, oy0 = (H - REF_H * s0) / 2;
     const z = 1 + 1.25 * Math.pow(g, 1.15);
-    const fx0 = ox0 + FOCUS.x * s0, fy0 = FOCUS.y * s0;
+    const fx0 = ox0 + FOCUS.x * s0, fy0 = oy0 + FOCUS.y * s0;
     const fx = lerp(fx0, W / 2, g), fy = lerp(fy0, H * 0.46, g) + bob;
     const s = s0 * z;
     view = { s0, s, ox: fx - FOCUS.x * s, oy: fy - FOCUS.y * s };
@@ -825,8 +864,8 @@
   // ===== 怨霊の手（一人称視点） =====
   // 手の位置（画像でもコード描画でも共通）
   function handPos(side, reach, scale, now) {
-    const s = Math.min(W, H) / 390 * scale;
-    const hx = W / 2 + side * W * (0.19 + reach * 0.03);
+    const s = H / 390 * scale;
+    const hx = W / 2 + side * H * (0.42 + reach * 0.05);
     // 最初はブラウン管のフチをつかみ、這うほど畳の上へ
     const edgeY = toScreenY(GLASS.y1);
     const hy = Math.min(edgeY + 38 * s, H * 0.88) - reach * H * 0.13;
@@ -838,7 +877,7 @@
   function drawHandImage(side, reach, scale, now) {
     const im = (reach > 0.5 && IMG.handReach) ? IMG.handReach : IMG.handGrip;
     const { x, y } = handPos(side, reach, scale, now);
-    const w = W * CFG_HANDS.width * scale, h = w * im.naturalHeight / im.naturalWidth;
+    const w = H * CFG_HANDS.size * scale, h = w * im.naturalHeight / im.naturalWidth;
     const imgSide = CFG_HANDS.imageSide === 'left' ? -1 : 1;
     ctx.save();
     ctx.translate(x, y);
@@ -853,7 +892,7 @@
     const { x, y, s } = handPos(side, reach, scale, now);
 
     // 腕（白い服の袖から伸びる）
-    const shX = W / 2 + side * W * 0.42, shY = H + 70 * s;
+    const shX = W / 2 + side * H * 0.85, shY = H + 70 * s;
     const wristX = x - side * 4 * s, wristY = y + 34 * s;
     const ang = Math.atan2(wristY - shY, wristX - shX);
     const nx = -Math.sin(ang), ny = Math.cos(ang);
@@ -1089,7 +1128,7 @@
     if (edgeY > H + 10) return;
     ctx.lineCap = 'round';
     for (const h of lipHair) {
-      const x = h.x * W, top = edgeY + h.top;
+      const x = W / 2 + (h.x - 0.5) * H * 1.7, top = edgeY + h.top;
       const sw = Math.sin(hairT * 0.7 + h.phase) * 4;
       ctx.strokeStyle = `rgba(4,4,6,${h.alpha})`;
       ctx.lineWidth = h.w;
@@ -1185,9 +1224,9 @@
     ctx.shadowBlur = 0;
   }
 
-  function drawButton(label, cy) {
-    const bw = Math.min(W * 0.62, 280), bh = 60;
-    const x = (W - bw) / 2, y = cy - bh / 2;
+  function drawButton(label, cy, cx = W / 2) {
+    const bw = Math.min(W * 0.62, 260), bh = 56;
+    const x = cx - bw / 2, y = cy - bh / 2;
     buttonRect = { x, y, w: bw, h: bh };
     ctx.beginPath(); roundRectPath(x, y, bw, bh, 6);
     ctx.fillStyle = 'rgba(10,14,20,0.55)';
@@ -1197,7 +1236,7 @@
     ctx.stroke();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    textGlow(label, W / 2, cy + 1, `bold 24px ${MINCHO}`, '#e3ebf6', 10);
+    textGlow(label, cx, cy + 1, `bold 24px ${MINCHO}`, '#e3ebf6', 10);
   }
 
   function drawMute() {
@@ -1230,21 +1269,24 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const jitter = now < glitchUntil ? rand(-4, 4) : 0;
-    textGlow('テレビ', W / 2 + jitter, H * 0.17, `${Math.round(s * 0.058)}px ${MINCHO}`, '#c9d4e2', 8);
+    // 左に縦書きのタイトル、右にボタン
+    const tx = W / 2 - Math.min(W * 0.2, H * 0.55), bx = W / 2 + Math.min(W * 0.2, H * 0.55);
     const big = Math.round(s * 0.24);
-    textGlow('怨', W / 2 - jitter, H * 0.17 + big * 0.95, `bold ${big}px ${MINCHO}`, '#e8eef7', 24);
-    textGlow('念', W / 2 + jitter, H * 0.17 + big * 2.0, `bold ${big}px ${MINCHO}`, '#e8eef7', 24);
+    const ty = H / 2 - big * 1.25;
+    textGlow('テレビ', tx + jitter, ty, `${Math.round(s * 0.058)}px ${MINCHO}`, '#c9d4e2', 8);
+    textGlow('怨', tx - jitter, ty + big * 0.95, `bold ${big}px ${MINCHO}`, '#e8eef7', 24);
+    textGlow('念', tx + jitter, ty + big * 2.0, `bold ${big}px ${MINCHO}`, '#e8eef7', 24);
     if (assetsPending > 0) {
       ctx.fillStyle = 'rgba(210,222,240,0.7)';
       ctx.font = `15px ${MINCHO}`;
-      ctx.fillText('読み込み中…', W / 2, H * 0.8);
+      ctx.fillText('読み込み中…', bx, H * 0.55);
       return;
     }
-    drawButton('這い出る', H * 0.8);
+    drawButton('這い出る', H * 0.55, bx);
     ctx.fillStyle = 'rgba(210,222,240,0.6)';
     ctx.font = `13px sans-serif`;
-    ctx.fillText('長押しで這い出る・押したまま動かしてよける', W / 2, H * 0.8 + 50);
-    ctx.fillText('PC：スペースで這う・矢印キーでよける', W / 2, H * 0.8 + 68);
+    ctx.fillText(isTouch ? '右：長押しで這い出る' : 'スペース：長押しで這い出る', bx, H * 0.55 + 48);
+    ctx.fillText(isTouch ? '左：スティックでお札をよける' : '矢印キー：お札をよける', bx, H * 0.55 + 66);
   }
 
   function drawPlayUI(now) {
@@ -1279,10 +1321,10 @@
     ctx.font = `14px ${MINCHO}`;
     if (!holding) {
       ctx.fillStyle = `rgba(220,230,245,${0.45 + Math.sin(now / 300) * 0.2})`;
-      ctx.fillText('長押しで這い出る', W / 2, y - 12);
+      ctx.fillText(isTouch ? '右を長押しで這い出る' : 'スペース長押しで這い出る', W / 2, y - 12);
     } else if (now - startTime < 6000) {
       ctx.fillStyle = 'rgba(220,230,245,0.55)';
-      ctx.fillText('押したまま動かしてお札をよける', W / 2, y - 12);
+      ctx.fillText(isTouch ? '左で動いてお札をよける' : '矢印キーでお札をよける', W / 2, y - 12);
     }
   }
 
@@ -1295,10 +1337,10 @@
     ctx.globalAlpha = a;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    textGlow('這い出た', W / 2, H * 0.3, `bold ${Math.round(Math.min(W, H) * 0.08)}px ${MINCHO}`);
-    textGlow(`${fmt(clearTime)}秒`, W / 2, H * 0.44, `bold ${Math.round(Math.min(W, H) * 0.15)}px ${MONO}`, '#eef3fa', 20);
-    textGlow(hits === 0 ? 'お札 0枚（完全回避）' : `お札 ${hits}枚`, W / 2, H * 0.53, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
-    drawButton('もう一回', H * 0.72);
+    textGlow('這い出た', W / 2, H * 0.2, `bold ${Math.round(Math.min(W, H) * 0.08)}px ${MINCHO}`);
+    textGlow(`${fmt(clearTime)}秒`, W / 2, H * 0.4, `bold ${Math.round(Math.min(W, H) * 0.15)}px ${MONO}`, '#eef3fa', 20);
+    textGlow(hits === 0 ? 'お札 0枚（完全回避）' : `お札 ${hits}枚`, W / 2, H * 0.58, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
+    drawButton('もう一回', H * 0.78);
     ctx.globalAlpha = 1;
   }
 
@@ -1342,10 +1384,17 @@
   const HIT_R = { x: 0.36, y: 0.5 };   // お札の当たり判定（楕円の半径）
   const WALL_R = { x: 0.72, y: 0.72 }; // 包囲のお札は大きめ（隙間に隠れられないように）
 
-  function dragPlayer(dx, dy) {
-    if (state !== 'playing' || stuck) return;
-    player.x = clamp(player.x + dx / (W * 0.33), -1, 1);
-    player.y = clamp(player.y + dy / (H * 0.2), -1, 1);
+  // バーチャルスティック（画面左半分のどこに触れてもそこが中心になる）
+  let stick = null, isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+  function stickRadius() { return H * 0.13; }
+  function stickVector() {
+    if (!stick) return [0, 0];
+    const R = stickRadius();
+    let dx = (stick.x - stick.ox) / R, dy = (stick.y - stick.oy) / R;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.12) return [0, 0];
+    if (len > 1) { dx /= len; dy /= len; }
+    return [dx, dy];
   }
 
   function hitTest(o) {
@@ -1368,13 +1417,43 @@
   }
 
   function movePlayerByKeys(dt) {
-    if (state !== 'playing' || stuck || !moveKeys.size) return;
+    if (state !== 'playing' || stuck) return;
     let vx = 0, vy = 0;
     moveKeys.forEach((k) => { vx += MOVE_KEYS[k][0]; vy += MOVE_KEYS[k][1]; });
     const len = Math.hypot(vx, vy);
-    if (!len) return;
-    player.x = clamp(player.x + vx / len * KEY_SPEED * dt, -1, 1);
-    player.y = clamp(player.y + vy / len * KEY_SPEED * dt, -1, 1);
+    if (len) { vx /= len; vy /= len; }
+    const [sx, sy] = stickVector();
+    vx = clamp(vx + sx, -1, 1); vy = clamp(vy + sy, -1, 1);
+    player.x = clamp(player.x + vx * KEY_SPEED * dt, -1, 1);
+    player.y = clamp(player.y + vy * KEY_SPEED * dt, -1, 1);
+  }
+
+  // タッチ操作のボタン表示（左：スティック、右：這うボタン）
+  function drawControls(now) {
+    if (!isTouch) return;
+    const R = stickRadius();
+    ctx.save();
+    // スティック
+    const bx = stick ? stick.ox : W * 0.12, by = stick ? stick.oy : H * 0.7;
+    ctx.globalAlpha = stick ? 0.8 : 0.4;
+    ctx.strokeStyle = 'rgba(220,230,245,0.7)'; ctx.lineWidth = 2;
+    ctx.fillStyle = 'rgba(10,14,20,0.35)';
+    ctx.beginPath(); ctx.arc(bx, by, R, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    const [vx, vy] = stickVector();
+    ctx.fillStyle = 'rgba(220,230,245,0.6)';
+    ctx.beginPath(); ctx.arc(bx + vx * R, by + vy * R, R * 0.42, 0, Math.PI * 2); ctx.fill();
+    // 這うボタン（右）
+    const cx = W * 0.88, cy = H * 0.7, cr = H * 0.13;
+    const on = activePointers.size > 0;
+    ctx.globalAlpha = on ? 0.85 : 0.45;
+    ctx.fillStyle = stuck ? 'rgba(160,30,20,0.55)' : on ? 'rgba(160,190,230,0.35)' : 'rgba(10,14,20,0.35)';
+    ctx.beginPath(); ctx.arc(cx, cy, cr * (on ? 0.94 : 1), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.globalAlpha = 0.9;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#e3ebf6';
+    ctx.font = `bold ${Math.round(cr * 0.38)}px ${MINCHO}`;
+    ctx.fillText(stuck ? '連打' : '這う', cx, cy);
+    ctx.restore();
   }
 
   function allCells() {
@@ -1573,7 +1652,7 @@
   }
 
   function cellScreen(cx, cy) {
-    return [W / 2 + (cx - pv.x) * W * 0.42, H * 0.47 + (cy - pv.y) * H * 0.2];
+    return [W / 2 + (cx - pv.x) * H * 0.72, H * 0.47 + (cy - pv.y) * H * 0.22];
   }
   function sizeAt(t) { return H * lerp(0.03, 0.62, Math.pow(Math.min(t, 1.3), 3)); }
   function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
@@ -1706,7 +1785,7 @@
   // 位置の表示（小さな枠の中に、自分の位置と狙われている場所）
   function drawPositionMap(now) {
     const size = 46;
-    const x0 = W - size - 16, y0 = H - 46 - size - 22;
+    const x0 = 22, y0 = 22;
     const mx = (x) => x0 + (x + 1) / 2 * size, my = (y) => y0 + (y + 1) / 2 * size;
     ctx.save();
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
@@ -1729,8 +1808,8 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const s = 1 + stuck.shake * 0.08;
-    textGlow('連打で振り払え', W / 2, H * 0.84, `bold ${Math.round(22 * s)}px ${MINCHO}`, '#ffd9d0', 16);
-    const bw = Math.min(W * 0.5, 220), x = (W - bw) / 2, y = H * 0.84 + 22;
+    textGlow('連打で振り払え', W / 2, H * 0.8, `bold ${Math.round(20 * s)}px ${MINCHO}`, '#ffd9d0', 16);
+    const bw = Math.min(W * 0.3, 220), x = (W - bw) / 2, y = H * 0.8 + 16;
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(x - 2, y - 2, bw + 4, 10);
     ctx.fillStyle = '#ff7a5c'; ctx.fillRect(x, y, bw * (stuck.taps / stuck.need), 6);
   }
@@ -1829,8 +1908,23 @@
     });
   }
 
+  // 縦向きのときの案内
+  function drawRotateNotice(now) {
+    ctx.fillStyle = '#050607';
+    ctx.fillRect(0, 0, W, H);
+    ctx.save();
+    ctx.translate(W / 2, H * 0.42);
+    ctx.rotate(-Math.PI / 2 * clamp(Math.sin(now / 700) * 1.5 + 0.5, 0, 1));
+    ctx.strokeStyle = '#cfd9e6'; ctx.lineWidth = 3;
+    ctx.beginPath(); rrect(ctx, -26, -46, 52, 92, 8); ctx.stroke();
+    ctx.restore();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    textGlow('横画面にしてください', W / 2, H * 0.6, `bold 20px ${MINCHO}`, '#e3ebf6', 8);
+  }
+
   // ===== ループ =====
   function loop(now) {
+    if (H > W) { lastFrame = now; drawRotateNotice(now); requestAnimationFrame(loop); return; }
     update(now);
     buttonRect = null;
 
@@ -1839,7 +1933,7 @@
     const bob = state === 'playing' ? Math.sin(crawlPhase * 2) * H * 0.006 : 0;
     computeView(state === 'title' ? 0 : g, bob);
     // 自分の位置（3×3）に合わせて部屋の見え方をずらす
-    view.ox -= pv.x * W * 0.2;
+    view.ox -= pv.x * H * 0.35;
     view.oy -= pv.y * H * 0.07;
 
     ctx.fillStyle = '#111416'; // 背景の下に余白が出たらテレビ本体の色で埋める
@@ -1863,6 +1957,7 @@
       roughen();
       drawCRT(now, holding ? 0.3 : 0.22);
       drawPlayUI(now);
+      drawControls(now);
     } else {
       // クリア：白飛び → 砂嵐 → 結果（霊媒師は逃げた）
       const t = now - clearAt;
