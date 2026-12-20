@@ -21,6 +21,7 @@
 </head>
 <body>
 <canvas id="game"></canvas>
+<script src="assets/config.js"></script>
 <script>
 (() => {
   'use strict';
@@ -233,7 +234,7 @@
     if (inRect(muteRect, px, py)) { toggleMute(); return; }
     if (state === 'playing') {
       activePointers.add(e.pointerId);
-    } else if (inRect(buttonRect, px, py)) {
+    } else if (inRect(buttonRect, px, py) && assetsPending === 0) {
       if (state === 'clear' && performance.now() - clearAt < 900) return; // 演出中は無視
       startGame();
     }
@@ -251,7 +252,7 @@
     if (e.repeat) return;
     if (state === 'playing') {
       if (e.code === 'Space') spaceDown = true;
-    } else if (state === 'title' || performance.now() - clearAt >= 900) {
+    } else if ((state === 'title' && assetsPending === 0) || (state === 'clear' && performance.now() - clearAt >= 900)) {
       startGame();
     }
   });
@@ -286,24 +287,41 @@
   }
 
   // ===== シーン（背景レイヤー＋コードで描く人物） =====
-  // 背景は「参考画像と同じ 1125×2048 の座標系（ref座標）」で扱う。
-  // assets/room.jpg（人物と手が写っていない背景）を置くとそれを使い、無ければコードで描いた和室を使う。
+  // 背景は「1125×2048 の座標系（ref座標）」で扱う。
+  // 画像素材は assets/config.js で指定する。見つからない画像は、その部分だけコードで描いた仮の絵を使う。
   const REF_W = 1125, REF_H = 2048;
-  const BG_IMAGE_URL = 'assets/room.jpg';
-  const GLASS = { x0: 62, y0: 292, x1: 1066, y1: 1598, r: 120 }; // ブラウン管のガラス部分（ref座標）
-  const FOCUS = { x: 575, y: 900 };                                // 這い出すときに寄っていく点
-  // 霊媒師の立ち位置（ref座標）。背景画像を差し替えたらここを合わせる
-  const MAN = { x: 0, y: 0, scale: 1, clipY: 1146 };                // clipY より下はテーブルの陰で隠れる
+  const CFG = window.TV_ONNEN_ASSETS || {};
+  const CFG_MAN = Object.assign({ poses: {}, anchor: { x: 590, y: 1190 }, height: 560, clipY: 1146, panicAt: 0.6, ofudaFrom: { x: 430, y: 700 } }, CFG.exorcist || {});
+  const CFG_HANDS = Object.assign({ imageSide: 'right', width: 0.42, anchor: { x: 0.5, y: 0.3 } }, CFG.hands || {});
+  const GLASS = Object.assign({ x0: 62, y0: 292, x1: 1066, y1: 1598 }, CFG.glass || {}, { r: 120 }); // ブラウン管のガラス部分
+  const FOCUS = Object.assign({ x: 575, y: 900 }, CFG.focus || {});                                    // 這い出すときに寄っていく点
+  // コードで描く霊媒師の位置調整（画像の霊媒師を使うときは config.js の exorcist を使う）
+  const MAN = { x: 0, y: 0, scale: 1, clipY: 1146 };
+  const DEBUG = /[?&]debug\b/.test(location.search);
 
-  let bgImg = null;      // 読み込めた背景画像
   let bgCanvas = null;   // コードで描いた背景
   let view = { s: 1, ox: 0, oy: 0, s0: 1 };
 
-  (() => {
+  // ---- 画像の読み込み ----
+  const IMG = {};             // 読み込めた画像
+  const assetStatus = [];     // [{ key, url, state: 'loading'|'ok'|'missing' }]
+  let assetsPending = 0;
+  function loadAsset(key, url) {
+    if (!url) return;
+    const st = { key, url, state: 'loading' };
+    assetStatus.push(st);
+    assetsPending++;
     const im = new Image();
-    im.onload = () => { if (im.naturalWidth > 0) bgImg = im; };
-    im.src = BG_IMAGE_URL;
-  })();
+    im.onload = () => { if (im.naturalWidth > 0) { IMG[key] = im; st.state = 'ok'; } else st.state = 'missing'; assetsPending--; };
+    im.onerror = () => { st.state = 'missing'; assetsPending--; };
+    im.src = url;
+  }
+  loadAsset('background', CFG.background);
+  loadAsset('foreground', CFG.foreground);
+  Object.keys(CFG_MAN.poses).forEach((k) => loadAsset('man_' + k, CFG_MAN.poses[k]));
+  loadAsset('handGrip', CFG_HANDS.grip);
+  loadAsset('handReach', CFG_HANDS.reach);
+  loadAsset('ofuda', CFG.ofuda);
 
   function lerp(a, b, t) { return a + (b - a) * t; }
   function lerp2(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t)]; }
@@ -714,13 +732,53 @@
   }
   function toScreenY(refY) { return view.oy + refY * view.s; }
 
+  // ---- 霊媒師（画像）：ポーズの切り替えはクロスフェード ----
+  let manPose = 'idle', manPrevPose = null, manPoseAt = 0;
+  let manPoseOverride = null, manPoseOverrideUntil = 0; // お札を投げる瞬間などに一時的に使う
+  function setManPose(pose, now) {
+    if (pose === manPose) return;
+    manPrevPose = manPose; manPose = pose; manPoseAt = now;
+  }
+  // 妨害の実装用：一定時間だけポーズを変える（例：showManPose('throw', 400)）
+  function showManPose(pose, ms) { manPoseOverride = pose; manPoseOverrideUntil = performance.now() + ms; }
+
+  function drawManImage(c, key, now, intensity, alpha) {
+    const im = IMG['man_' + key] || IMG.man_idle;
+    if (!im) return;
+    const h = CFG_MAN.height, w = h * im.naturalWidth / im.naturalHeight;
+    const breath = Math.sin(now / 900) * 0.006;
+    const sway = Math.sin(now / 1400) * 3;
+    const tr = intensity * (Math.sin(now / 37) * 1.5 + Math.sin(now / 23));
+    c.save();
+    c.globalAlpha *= alpha;
+    c.translate(CFG_MAN.anchor.x + sway + tr, CFG_MAN.anchor.y);
+    c.scale(1, 1 + breath);
+    c.drawImage(im, -w / 2, -h, w, h);
+    c.restore();
+  }
+
+  function drawExorcistLayer(c, now, intensity) {
+    if (!IMG.man_idle) { drawExorcist(c, now, intensity); return; }
+    let want = intensity >= CFG_MAN.panicAt && IMG.man_panic ? 'panic' : 'idle';
+    if (manPoseOverride && now < manPoseOverrideUntil && IMG['man_' + manPoseOverride]) want = manPoseOverride;
+    setManPose(want, now);
+    c.save();
+    c.beginPath(); c.rect(0, 0, REF_W, CFG_MAN.clipY); c.clip();
+    const fade = clamp((now - manPoseAt) / 140, 0, 1);
+    if (manPrevPose && fade < 1) drawManImage(c, manPrevPose, now, intensity, 1 - fade);
+    drawManImage(c, manPose, now, intensity, fade < 1 && manPrevPose ? fade : 1);
+    c.restore();
+  }
+
   function drawScene(now, showMan, intensity) {
-    if (!bgImg && !bgCanvas) bgCanvas = renderRoomBG();
+    if (!IMG.background && !bgCanvas) bgCanvas = renderRoomBG();
     ctx.save();
     ctx.setTransform(DPR * view.s, 0, 0, DPR * view.s, DPR * view.ox, DPR * view.oy);
-    ctx.drawImage(bgImg || bgCanvas, 0, 0, REF_W, REF_H);
-    if (showMan) drawExorcist(ctx, now, intensity);
-    if (!bgImg) {
+    ctx.drawImage(IMG.background || bgCanvas, 0, 0, REF_W, REF_H);
+    if (showMan) drawExorcistLayer(ctx, now, intensity);
+    if (IMG.foreground) {
+      ctx.drawImage(IMG.foreground, 0, 0, REF_W, REF_H);
+    } else if (!IMG.background) {
       // テーブルとフチは霊媒師より手前
       ctx.save();
       ctx.beginPath(); rrect(ctx, GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0, GLASS.r); ctx.clip();
@@ -738,14 +796,34 @@
   let flick = 1;
 
   // ===== 怨霊の手（一人称視点） =====
-  function drawArmAndHand(side, reach, scale, now) {
+  // 手の位置（画像でもコード描画でも共通）
+  function handPos(side, reach, scale, now) {
     const s = Math.min(W, H) / 390 * scale;
     const hx = W / 2 + side * W * (0.19 + reach * 0.03);
     // 最初はブラウン管のフチをつかみ、這うほど畳の上へ
     const edgeY = toScreenY(GLASS.y1);
     const hy = Math.min(edgeY + 38 * s, H * 0.88) - reach * H * 0.13;
     const tremble = Math.sin(now / 47 + side) * 0.8 + Math.sin(now / 13 + side * 2) * 0.4;
-    const x = hx + tremble, y = hy;
+    return { x: hx + tremble, y: hy, s };
+  }
+
+  // 画像の手：右手（または左手）の画像を、反対側は左右反転して使う
+  function drawHandImage(side, reach, scale, now) {
+    const im = (reach > 0.5 && IMG.handReach) ? IMG.handReach : IMG.handGrip;
+    const { x, y } = handPos(side, reach, scale, now);
+    const w = W * CFG_HANDS.width * scale, h = w * im.naturalHeight / im.naturalWidth;
+    const imgSide = CFG_HANDS.imageSide === 'left' ? -1 : 1;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(side * -0.08);
+    if (side !== imgSide) ctx.scale(-1, 1);
+    ctx.drawImage(im, -w * CFG_HANDS.anchor.x, -h * CFG_HANDS.anchor.y, w, h);
+    ctx.restore();
+  }
+
+  function drawArmAndHand(side, reach, scale, now) {
+    if (IMG.handGrip) { drawHandImage(side, reach, scale, now); return; }
+    const { x, y, s } = handPos(side, reach, scale, now);
 
     // 腕（白い服の袖から伸びる）
     const shX = W / 2 + side * W * 0.42, shY = H + 70 * s;
@@ -1129,6 +1207,12 @@
     const big = Math.round(s * 0.24);
     textGlow('怨', W / 2 - jitter, H * 0.17 + big * 0.95, `bold ${big}px ${MINCHO}`, '#e8eef7', 24);
     textGlow('念', W / 2 + jitter, H * 0.17 + big * 2.0, `bold ${big}px ${MINCHO}`, '#e8eef7', 24);
+    if (assetsPending > 0) {
+      ctx.fillStyle = 'rgba(210,222,240,0.7)';
+      ctx.font = `15px ${MINCHO}`;
+      ctx.fillText('読み込み中…', W / 2, H * 0.8);
+      return;
+    }
     drawButton('這い出る', H * 0.8);
     ctx.fillStyle = 'rgba(210,222,240,0.6)';
     ctx.font = `13px sans-serif`;
@@ -1179,6 +1263,54 @@
     ctx.globalAlpha = 1;
   }
 
+  // ===== 位置合わせ用の表示（index.html?debug） =====
+  function drawDebug() {
+    ctx.save();
+    ctx.setTransform(DPR * view.s, 0, 0, DPR * view.s, DPR * view.ox, DPR * view.oy);
+    const px = 1 / view.s;
+    ctx.lineWidth = px;
+    ctx.font = `${11 * px}px ${MONO}`;
+    ctx.textBaseline = 'top';
+    for (let x = 0; x <= REF_W; x += 100) {
+      ctx.strokeStyle = x % 500 ? 'rgba(255,255,0,0.18)' : 'rgba(255,255,0,0.5)';
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, REF_H); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,0,0.8)'; ctx.fillText(String(x), x + 2 * px, 2 * px);
+    }
+    for (let y = 0; y <= REF_H; y += 100) {
+      ctx.strokeStyle = y % 500 ? 'rgba(255,255,0,0.18)' : 'rgba(255,255,0,0.5)';
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(REF_W, y); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,0,0.8)'; ctx.fillText(String(y), 2 * px, y + 2 * px);
+    }
+    ctx.lineWidth = 2 * px;
+    ctx.strokeStyle = '#0ff';
+    ctx.strokeRect(GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0);
+    ctx.strokeStyle = '#f0f';
+    ctx.beginPath(); ctx.moveTo(0, CFG_MAN.clipY); ctx.lineTo(REF_W, CFG_MAN.clipY); ctx.stroke();
+    const dot = (p, col, label) => {
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(p.x, p.y, 6 * px, 0, Math.PI * 2); ctx.fill();
+      ctx.fillText(label, p.x + 8 * px, p.y - 4 * px);
+    };
+    dot(FOCUS, '#0f0', 'focus');
+    dot(CFG_MAN.anchor, '#f0f', 'exorcist.anchor');
+    dot(CFG_MAN.ofudaFrom, '#f80', 'ofudaFrom');
+    ctx.restore();
+    // 手の基準点（画面座標）
+    [-1, 1].forEach((side) => {
+      const p = handPos(side, 0, 1, performance.now());
+      ctx.fillStyle = '#0ff'; ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.fill();
+    });
+    // 素材の読み込み状況
+    ctx.font = `11px ${MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    assetStatus.forEach((a, i) => {
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(6, 60 + i * 15, W - 12, 15);
+      ctx.fillStyle = a.state === 'ok' ? '#7f7' : a.state === 'missing' ? '#f77' : '#ff7';
+      ctx.fillText(`${a.state === 'ok' ? 'OK ' : a.state === 'missing' ? 'なし' : '…  '} ${a.key}: ${a.url}`, 10, 62 + i * 15);
+    });
+  }
+
   // ===== ループ =====
   function loop(now) {
     update(now);
@@ -1221,6 +1353,7 @@
       drawClearUI(now);
     }
     drawMute();
+    if (DEBUG) drawDebug();
     requestAnimationFrame(loop);
   }
   resize();
