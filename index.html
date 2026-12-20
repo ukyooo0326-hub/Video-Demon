@@ -16,7 +16,7 @@
     -webkit-touch-callout: none;
     -webkit-tap-highlight-color: transparent;
   }
-  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; }
+  canvas { display: block; margin: 0 auto; height: 100vh; height: 100dvh; }
 </style>
 </head>
 <body>
@@ -34,7 +34,8 @@
   // ===== Canvas =====
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
-  let W = 0, H = 0, DPR = 1, U = 1, VPX = 0, VPY = 0;
+  let W = 0, H = 0, DPR = 1;
+  let lowCanvas = null, lowCtx = null; // 画質を荒くするための縮小バッファ
 
   // ===== 状態 =====
   let state = 'title';       // 'title' | 'playing' | 'clear'
@@ -58,22 +59,26 @@
   let noiseFrames = [];
   let scanPattern = null;
   let hair = [];
+  let lipHair = [];
 
   function rand(a, b) { return a + Math.random() * (b - a); }
   function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
 
   function resize() {
     DPR = Math.min(window.devicePixelRatio || 1, 2);
-    W = window.innerWidth;
     H = window.innerHeight;
+    // 縦長の画（9:16強）に合わせる。横長の画面では左右を黒帯にする
+    W = Math.min(window.innerWidth, Math.round(H * 1125 / 2048));
+    canvas.style.width = W + 'px';
     canvas.width = Math.round(W * DPR);
     canvas.height = Math.round(H * DPR);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
 
-    // 透視投影の基準（1単位 = 画面幅の半分）
-    U = W / 2;
-    VPX = W / 2;
-    VPY = H * 0.42;
+    lowCanvas = document.createElement('canvas');
+    lowCanvas.width = Math.max(160, Math.round(W / 1.8));
+    lowCanvas.height = Math.max(280, Math.round(H / 1.8));
+    lowCtx = lowCanvas.getContext('2d');
+    bgCanvas = null; // 背景を新しいサイズで描き直す
 
     buildNoise();
     buildScanlines();
@@ -109,14 +114,18 @@
 
   function buildHair() {
     hair = [];
-    const n = 90;
+    lipHair = [];
+    for (let i = 0; i < 46; i++) {
+      lipHair.push({ x: rand(0.18, 0.82), w: rand(0.8, 3), alpha: rand(0.5, 0.95), bend: rand(-30, 30), top: rand(-14, 6), phase: rand(0, 6) });
+    }
+    const n = 44;
     for (let i = 0; i < n; i++) {
       const sideStrand = Math.random() < 0.82;
       let x;
       if (sideStrand) {
         const left = Math.random() < 0.5;
         const t = Math.pow(Math.random(), 1.6) * 0.36;
-        x = left ? W * (t - 0.04) : W * (1.04 - t);
+        x = left ? W * (t * 0.55 - 0.04) : W * (1.04 - t * 0.55);
       } else {
         x = rand(W * 0.25, W * 0.75);
       }
@@ -135,7 +144,6 @@
   }
 
   window.addEventListener('resize', resize);
-  resize();
 
   // ===== 音（WebAudio で合成：砂嵐とブラウン管のハム音） =====
   let actx = null, master = null, noiseGain = null, humGain = null;
@@ -217,23 +225,23 @@
   // ===== 入力 =====
   function inRect(r, x, y) { return r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
 
-  canvas.addEventListener('pointerdown', (e) => {
+  window.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     initAudio();
-    if (inRect(muteRect, e.clientX, e.clientY)) { toggleMute(); return; }
+    const r = canvas.getBoundingClientRect();
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    if (inRect(muteRect, px, py)) { toggleMute(); return; }
     if (state === 'playing') {
       activePointers.add(e.pointerId);
-      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    } else if (inRect(buttonRect, e.clientX, e.clientY)) {
+    } else if (inRect(buttonRect, px, py)) {
       if (state === 'clear' && performance.now() - clearAt < 900) return; // 演出中は無視
       startGame();
     }
   });
   const releasePointer = (e) => { activePointers.delete(e.pointerId); };
-  canvas.addEventListener('pointerup', releasePointer);
-  canvas.addEventListener('pointercancel', releasePointer);
-  canvas.addEventListener('lostpointercapture', releasePointer);
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  window.addEventListener('pointerup', releasePointer);
+  window.addEventListener('pointercancel', releasePointer);
+  window.addEventListener('contextmenu', (e) => e.preventDefault());
 
   window.addEventListener('keydown', (e) => {
     if (e.code === 'KeyM') { toggleMute(); return; }
@@ -277,291 +285,465 @@
     setAudio(now);
   }
 
-  // ===== 3D 部屋（一点透視） =====
-  // 座標：x 左右（部屋の幅 ±1.7）、y 上下（下が正、床=1.25、天井=-2.0）、z 奥行き（カメラ=0）
-  let camZ = 0, camY = 0, camX = 0, flick = 1;
+  // ===== シーン（背景レイヤー＋コードで描く人物） =====
+  // 背景は「参考画像と同じ 1125×2048 の座標系（ref座標）」で扱う。
+  // assets/room.jpg（人物と手が写っていない背景）を置くとそれを使い、無ければコードで描いた和室を使う。
+  const REF_W = 1125, REF_H = 2048;
+  const BG_IMAGE_URL = 'assets/room.jpg';
+  const GLASS = { x0: 62, y0: 292, x1: 1066, y1: 1598, r: 120 }; // ブラウン管のガラス部分（ref座標）
+  const FOCUS = { x: 575, y: 900 };                                // 這い出すときに寄っていく点
+  // 霊媒師の立ち位置（ref座標）。背景画像を差し替えたらここを合わせる
+  const MAN = { x: 0, y: 0, scale: 1, clipY: 1146 };                // clipY より下はテーブルの陰で隠れる
 
-  function P(x, y, z) {
-    const zz = Math.max(z - camZ, 0.04);
-    const f = 1 / zz;
-    return [VPX + (x - camX) * U * f, VPY + (y - camY) * U * f];
-  }
-  function depthF(z) { return 1 / Math.max(z - camZ, 0.04); }
+  let bgImg = null;      // 読み込めた背景画像
+  let bgCanvas = null;   // コードで描いた背景
+  let view = { s: 1, ox: 0, oy: 0, s0: 1 };
 
-  // 奥行きに応じた明るさ（テレビの光はカメラ位置から出ている）
-  function shade(r, g, b, z, k = 1) {
-    const zz = Math.max(z - camZ, 0.15);
-    const L = clamp((0.22 + 1.5 / (zz * zz)) * flick * k, 0, 1.6);
-    return `rgb(${Math.round(r * L)},${Math.round(g * L * 1.03)},${Math.round(b * L * 1.12)})`;
-  }
+  (() => {
+    const im = new Image();
+    im.onload = () => { if (im.naturalWidth > 0) bgImg = im; };
+    im.src = BG_IMAGE_URL;
+  })();
 
-  function poly(pts, fill) {
-    ctx.beginPath();
-    ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-    ctx.closePath();
-    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-  }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function lerp2(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t)]; }
 
-  // 直方体（見える面だけ描く）
-  function box(x0, x1, y0, y1, z0, z1, c, opts = {}) {
-    const [r, g, b] = c;
-    // 側面
-    if (x0 > camX) poly([P(x0, y0, z0), P(x0, y0, z1), P(x0, y1, z1), P(x0, y1, z0)], shade(r, g, b, (z0 + z1) / 2, 0.55));
-    if (x1 < camX) poly([P(x1, y0, z0), P(x1, y0, z1), P(x1, y1, z1), P(x1, y1, z0)], shade(r, g, b, (z0 + z1) / 2, 0.55));
-    // 上面
-    if (y0 > camY) poly([P(x0, y0, z0), P(x1, y0, z0), P(x1, y0, z1), P(x0, y0, z1)], shade(r, g, b, (z0 + z1) / 2, opts.top || 1.15));
-    // 正面
-    poly([P(x0, y0, z0), P(x1, y0, z0), P(x1, y1, z0), P(x0, y1, z0)], shade(r, g, b, z0, opts.front || 0.85));
+  function quad(c, pts, fill) {
+    c.beginPath();
+    c.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) c.lineTo(pts[i][0], pts[i][1]);
+    c.closePath();
+    if (fill) { c.fillStyle = fill; c.fill(); }
   }
 
-  const BACK = 2.4, FLOOR = 1.25, CEIL = -2.0, WALL = 1.7;
+  function rrect(c, x, y, w, h, r) {
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
 
-  function drawRoom(now, showResident, residentFear) {
-    const NEAR = camZ + 0.05;
+  // --- 和室の透視（奥の壁を基準に、床・側壁の点を求める） ---
+  const BWALL = { x0: 297, y0: 470, x1: 829, y1: 1160 };
+  const K = 0.527, ZB = 1 / K, MPX = 287; // 奥の壁での1m = 287px
+  function tOf(v) { const z = ZB + (1 - ZB) * v; return (1 / z - K) / (1 - K); }
+  function dScale(v) { const z = ZB + (1 - ZB) * v; return (1 / z) / K; }
+  function floorPt(u, v) {
+    const t = tOf(v);
+    return lerp2(lerp2([BWALL.x0, BWALL.y1], [GLASS.x0, GLASS.y1], t), lerp2([BWALL.x1, BWALL.y1], [GLASS.x1, GLASS.y1], t), u);
+  }
+  function upPt(u, v, m) { const p = floorPt(u, v); return [p[0], p[1] - m * MPX * dScale(v)]; }
+  function wallPt(side, s, hy) {
+    const t = tOf(s);
+    const bx = side < 0 ? BWALL.x0 : BWALL.x1, gx = side < 0 ? GLASS.x0 : GLASS.x1;
+    const top = lerp2([bx, BWALL.y0], [gx, GLASS.y0], t), bot = lerp2([bx, BWALL.y1], [gx, GLASS.y1], t);
+    return lerp2(top, bot, hy);
+  }
+  function wallQuad(c, side, s0, s1, h0, h1, fill) {
+    quad(c, [wallPt(side, s0, h0), wallPt(side, s1, h0), wallPt(side, s1, h1), wallPt(side, s0, h1)], fill);
+  }
 
-    // 天井・壁・床
-    poly([P(-WALL, CEIL, NEAR), P(WALL, CEIL, NEAR), P(WALL, CEIL, BACK), P(-WALL, CEIL, BACK)], shade(28, 30, 34, 1.6, 0.6));
-    poly([P(-WALL, CEIL, NEAR), P(-WALL, CEIL, BACK), P(-WALL, FLOOR, BACK), P(-WALL, FLOOR, NEAR)], shade(52, 54, 56, 1.7, 0.75));
-    poly([P(WALL, CEIL, NEAR), P(WALL, CEIL, BACK), P(WALL, FLOOR, BACK), P(WALL, FLOOR, NEAR)], shade(52, 54, 56, 1.7, 0.75));
-    poly([P(-WALL, CEIL, BACK), P(WALL, CEIL, BACK), P(WALL, FLOOR, BACK), P(-WALL, FLOOR, BACK)], shade(60, 62, 64, BACK));
-    poly([P(-WALL, FLOOR, NEAR), P(WALL, FLOOR, NEAR), P(WALL, FLOOR, BACK), P(-WALL, FLOOR, BACK)], shade(58, 46, 36, 1.5, 0.9));
+  function renderRoomBG() {
+    const q = clamp(H * 1.4 / REF_H, 0.35, 1.2);
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(REF_W * q); cv.height = Math.round(REF_H * q);
+    const c = cv.getContext('2d');
+    c.scale(q, q);
 
-    // 天井と壁の境目の陰
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(0,0,0,0.5)';
-    [[-WALL, CEIL], [WALL, CEIL], [-WALL, FLOOR], [WALL, FLOOR]].forEach(([x, y]) => {
-      const a = P(x, y, NEAR), b = P(x, y, BACK);
-      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
-    });
+    // 部屋の外（テレビの上の暗い壁）
+    c.fillStyle = '#0b0c0d';
+    c.fillRect(0, 0, REF_W, REF_H);
 
-    // フローリングの継ぎ目
-    ctx.save();
-    poly([P(-WALL, FLOOR, NEAR), P(WALL, FLOOR, NEAR), P(WALL, FLOOR, BACK), P(-WALL, FLOOR, BACK)]);
-    ctx.clip();
-    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-    ctx.lineWidth = 1;
-    for (let x = -WALL; x <= WALL + 0.001; x += 0.22) {
-      const a = P(x, FLOOR, NEAR), b = P(x, FLOOR, BACK);
-      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    // ===== ガラスの内側：和室 =====
+    c.save();
+    c.beginPath(); rrect(c, GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0, GLASS.r); c.clip();
+
+    // 天井（板張り＋竿縁）
+    quad(c, [[BWALL.x0, BWALL.y0], [BWALL.x1, BWALL.y0], wallPt(1, 1.3, 0), wallPt(-1, 1.3, 0)], '#3b3128');
+    c.strokeStyle = 'rgba(15,10,6,0.7)'; c.lineWidth = 4;
+    for (let i = 0; i <= 6; i++) {
+      const u = i / 6;
+      const a = [lerp(BWALL.x0, BWALL.x1, u), BWALL.y0], b = lerp2(wallPt(-1, 1.3, 0), wallPt(1, 1.3, 0), u);
+      c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
     }
-    ctx.strokeStyle = 'rgba(0,0,0,0.22)';
-    let row = 0;
-    for (let z = BACK; z > NEAR; z -= 0.28, row++) {
-      for (let x = -WALL + (row % 2) * 0.11; x < WALL; x += 0.44) {
-        const a = P(x, FLOOR, z), b = P(x + 0.22, FLOOR, z);
-        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    c.lineWidth = 9; c.strokeStyle = '#241b14';
+    [0.35, 0.8].forEach((s) => { const a = wallPt(-1, s, 0), b = wallPt(1, s, 0); c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke(); });
+
+    // 奥の壁：欄間の白壁・長押・襖・柱・台所
+    quad(c, [[BWALL.x0, BWALL.y0], [BWALL.x1, BWALL.y0], [BWALL.x1, 575], [BWALL.x0, 575]], '#b9b29e');
+    quad(c, [[BWALL.x0, 575], [BWALL.x1, 575], [BWALL.x1, 600], [BWALL.x0, 600]], '#3a2a1d');
+    // 襖2枚
+    const fus = (x0, x1) => {
+      const g = c.createLinearGradient(x0, 600, x1, 1160);
+      g.addColorStop(0, '#cfc8b4'); g.addColorStop(1, '#a9a28d');
+      c.fillStyle = g; c.fillRect(x0, 602, x1 - x0, 556);
+      c.strokeStyle = '#2b2018'; c.lineWidth = 6; c.strokeRect(x0 + 3, 603, x1 - x0 - 6, 553);
+      // 引手
+      c.fillStyle = '#2a2420'; c.beginPath(); c.arc(x1 - 24, 900, 10, 0, Math.PI * 2); c.fill();
+      // 汚れ・シミ
+      for (let i = 0; i < 26; i++) {
+        c.fillStyle = `rgba(80,70,50,${rand(0.04, 0.12)})`;
+        c.beginPath(); c.ellipse(rand(x0 + 10, x1 - 10), rand(1000, 1150), rand(6, 30), rand(4, 14), rand(0, 3), 0, Math.PI * 2); c.fill();
       }
-    }
-    // 月明かりが床に落ちる
-    ctx.globalCompositeOperation = 'lighter';
-    poly([P(-1.45, FLOOR, BACK), P(-0.75, FLOOR, BACK), P(-0.2, FLOOR, 1.75), P(-1.1, FLOOR, 1.6)], 'rgba(70,95,140,0.10)');
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.restore();
+    };
+    fus(BWALL.x0, 470);
+    fus(470, 642);
+    quad(c, [[642, 575], [662, 575], [662, 1160], [642, 1160]], '#33251a'); // 柱
 
+    // 台所（奥、暖色の蛍光灯）
+    c.save();
+    c.beginPath(); c.rect(662, 600, BWALL.x1 - 662, 560); c.clip();
+    c.fillStyle = '#c9c2a8'; c.fillRect(662, 600, 170, 560);
+    // 奥行き：床（フローリング）
+    quad(c, [[662, 1160], [BWALL.x1, 1160], [BWALL.x1, 1080], [690, 1080]], '#6b4a2e');
+    // 吊り戸棚
+    c.fillStyle = '#ddd6c2'; c.fillRect(690, 640, 120, 85);
+    c.strokeStyle = 'rgba(60,50,40,0.5)'; c.lineWidth = 2;
+    c.strokeRect(690, 640, 60, 85); c.strokeRect(750, 640, 60, 85);
+    // タイル壁と窓
+    c.fillStyle = '#e1dccd'; c.fillRect(690, 725, 120, 190);
+    c.strokeStyle = 'rgba(120,110,95,0.35)'; c.lineWidth = 1;
+    for (let y = 735; y < 915; y += 14) { c.beginPath(); c.moveTo(690, y); c.lineTo(810, y); c.stroke(); }
+    for (let x = 700; x < 810; x += 14) { c.beginPath(); c.moveTo(x, 725); c.lineTo(x, 915); c.stroke(); }
+    c.fillStyle = '#1d2733'; c.fillRect(705, 750, 85, 85);
+    c.strokeStyle = '#8a8476'; c.lineWidth = 4; c.strokeRect(705, 750, 85, 85);
+    // 調味料のビン
+    for (let i = 0; i < 6; i++) { c.fillStyle = ['#3a2a1a', '#8a3020', '#d0c8b0', '#2a3a2a'][i % 4]; c.fillRect(696 + i * 18, 885 - (i % 3) * 8, 8, 30 + (i % 3) * 8); }
+    // カウンターと下の戸棚
+    c.fillStyle = '#9b9a92'; c.fillRect(686, 912, 130, 10);
+    c.fillStyle = '#d6cfba'; c.fillRect(690, 922, 125, 150);
+    c.strokeStyle = 'rgba(60,50,40,0.45)'; c.lineWidth = 2;
+    c.strokeRect(690, 922, 62, 150); c.strokeRect(752, 922, 62, 150);
+    // ゴミ箱
+    c.fillStyle = '#a8aaa8'; c.fillRect(780, 1000, 34, 90);
+    // 蛍光灯の光
+    const kl = c.createRadialGradient(750, 640, 10, 750, 760, 330);
+    kl.addColorStop(0, 'rgba(255,235,190,0.45)'); kl.addColorStop(1, 'rgba(255,220,170,0)');
+    c.fillStyle = kl; c.fillRect(662, 600, 170, 560);
+    c.restore();
+    // 台所の入口の枠
+    c.strokeStyle = '#3b2a1c'; c.lineWidth = 12;
+    c.strokeRect(668, 600, BWALL.x1 - 674, 560);
+
+    // 左の壁：カレンダー・カーテン・コンセント
+    quad(c, [[BWALL.x0, BWALL.y0], wallPt(-1, 1.3, 0), wallPt(-1, 1.3, 1), [BWALL.x0, BWALL.y1]], '#a49d88');
+    wallQuad(c, -1, 0, 1.3, 0.13, 0.165, '#3a2a1d');
+    wallQuad(c, -1, 0.18, 0.3, 0.3, 0.56, '#d8d4c8');
+    wallQuad(c, -1, 0.19, 0.29, 0.32, 0.42, '#3b4350');
+    for (let i = 0; i < 9; i++) {
+      const s0 = lerp(0.55, 1.05, i / 9), s1 = lerp(0.55, 1.05, (i + 1) / 9);
+      wallQuad(c, -1, s0, s1, 0.16, 0.86, i % 2 ? '#bdbbb0' : '#d8d6ca');
+    }
+    wallQuad(c, -1, 0.28, 0.3, 0.9, 0.93, '#e8e4d8');
+    // 右の壁：襖と隙間
+    quad(c, [[BWALL.x1, BWALL.y0], wallPt(1, 1.3, 0), wallPt(1, 1.3, 1), [BWALL.x1, BWALL.y1]], '#9e977f');
+    wallQuad(c, 1, 0, 1.3, 0.13, 0.165, '#3a2a1d');
+    wallQuad(c, 1, 0.05, 0.42, 0.165, 1, '#c3bca6');
+    wallQuad(c, 1, 0.42, 0.5, 0.165, 1, '#16120f');            // 少し開いた隙間
+    wallQuad(c, 1, 0.5, 0.95, 0.165, 1, '#bbb49d');
+    c.strokeStyle = '#2b2018'; c.lineWidth = 5;
+    [[0.05, 0.42], [0.5, 0.95]].forEach(([a, b]) => { quad(c, [wallPt(1, a, 0.165), wallPt(1, b, 0.165), wallPt(1, b, 1), wallPt(1, a, 1)]); c.stroke(); });
+
+    // 畳
+    quad(c, [floorPt(0, 0), floorPt(1, 0), floorPt(1, 1.3), floorPt(0, 1.3)], '#8b8461');
+    c.strokeStyle = 'rgba(70,64,40,0.18)'; c.lineWidth = 1.2;
+    for (let i = 0; i <= 120; i++) {
+      const u = i / 120; const a = floorPt(u, 0), b = floorPt(u, 1.3);
+      c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+    }
+    const heriV = (u, v0, v1) => quad(c, [floorPt(u - 0.006, v0), floorPt(u + 0.006, v0), floorPt(u + 0.006, v1), floorPt(u - 0.006, v1)], '#25261d');
+    const heriH = (v, u0, u1) => quad(c, [floorPt(u0, v - 0.012), floorPt(u1, v - 0.012), floorPt(u1, v + 0.012), floorPt(u0, v + 0.012)], '#25261d');
+    heriH(0.48, 0, 1); heriH(1.02, 0, 1);
+    heriV(0.5, 0, 0.48); heriV(0.3, 0.48, 1.02); heriV(0.72, 0.48, 1.02); heriV(0.5, 1.02, 1.3);
+    // 畳の日焼けムラ
+    for (let i = 0; i < 40; i++) {
+      const p = floorPt(rand(0, 1), rand(0, 1.25));
+      c.fillStyle = `rgba(${rand(0, 1) < 0.5 ? '60,50,30' : '170,160,120'},${rand(0.03, 0.08)})`;
+      c.beginPath(); c.ellipse(p[0], p[1], rand(20, 80), rand(8, 30), 0, 0, Math.PI * 2); c.fill();
+    }
     // 幅木
-    poly([P(-WALL, FLOOR - 0.06, BACK), P(WALL, FLOOR - 0.06, BACK), P(WALL, FLOOR, BACK), P(-WALL, FLOOR, BACK)], shade(30, 30, 32, BACK));
-    poly([P(-WALL, FLOOR - 0.06, NEAR), P(-WALL, FLOOR - 0.06, BACK), P(-WALL, FLOOR, BACK), P(-WALL, FLOOR, NEAR)], shade(30, 30, 32, 1.6, 0.7));
-    poly([P(WALL, FLOOR - 0.06, NEAR), P(WALL, FLOOR - 0.06, BACK), P(WALL, FLOOR, BACK), P(WALL, FLOOR, NEAR)], shade(30, 30, 32, 1.6, 0.7));
+    c.strokeStyle = '#2a2018'; c.lineWidth = 6;
+    [[[BWALL.x0, BWALL.y1], [BWALL.x1, BWALL.y1]], [[BWALL.x0, BWALL.y1], floorPt(0, 1.3)], [[BWALL.x1, BWALL.y1], floorPt(1, 1.3)]]
+      .forEach(([a, b]) => { c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke(); });
 
-    // 窓（夜・月明かり）
-    const w0 = P(-1.5, -1.6, BACK), w1 = P(-0.7, -0.35, BACK);
-    const wg = ctx.createLinearGradient(w0[0], w0[1], w1[0], w1[1]);
-    wg.addColorStop(0, '#1b2638');
-    wg.addColorStop(0.5, '#0e1522');
-    wg.addColorStop(1, '#070a10');
-    ctx.fillStyle = wg;
-    ctx.fillRect(w0[0], w0[1], w1[0] - w0[0], w1[1] - w0[1]);
-    // 月のにじみ
-    const mx = w0[0] + (w1[0] - w0[0]) * 0.7, my = w0[1] + (w1[1] - w0[1]) * 0.25;
-    const mr = (w1[0] - w0[0]) * 0.5;
-    const mg = ctx.createRadialGradient(mx, my, 0, mx, my, mr);
-    mg.addColorStop(0, 'rgba(170,190,220,0.35)');
-    mg.addColorStop(1, 'rgba(170,190,220,0)');
-    ctx.fillStyle = mg;
-    ctx.fillRect(w0[0], w0[1], w1[0] - w0[0], w1[1] - w0[1]);
-    // 窓枠
-    ctx.strokeStyle = shade(40, 40, 42, BACK);
-    ctx.lineWidth = Math.max(1.5, 0.035 * U * depthF(BACK));
-    ctx.strokeRect(w0[0], w0[1], w1[0] - w0[0], w1[1] - w0[1]);
-    ctx.beginPath();
-    ctx.moveTo((w0[0] + w1[0]) / 2, w0[1]); ctx.lineTo((w0[0] + w1[0]) / 2, w1[1]);
-    ctx.moveTo(w0[0], (w0[1] + w1[1]) / 2); ctx.lineTo(w1[0], (w0[1] + w1[1]) / 2);
-    ctx.stroke();
-    // カーテン（ひだ）
-    drawCurtain(-1.68, -1.42, now);
-    drawCurtain(-0.78, -0.5, now);
+    // 散らかった物：段ボール・服・新聞・ティッシュ・コード・座布団
+    const boxAt = (u0, u1, v0, v1, hm, col) => {
+      const t = [upPt(u0, v0, hm), upPt(u1, v0, hm), upPt(u1, v1, hm), upPt(u0, v1, hm)];
+      quad(c, [t[3], t[2], floorPt(u1, v1), floorPt(u0, v1)], col[0]);
+      quad(c, t, col[1]);
+    };
+    boxAt(0.02, 0.16, 0.05, 0.2, 0.22, ['#5d4630', '#7a5e40']);
+    const blob = (u, v, r, col) => { const p = floorPt(u, v); const d = dScale(v); c.fillStyle = col; c.beginPath(); c.ellipse(p[0], p[1], r * d * 1.4, r * d * 0.6, rand(-0.3, 0.3), 0, Math.PI * 2); c.fill(); };
+    blob(0.22, 0.12, 30, '#56585c'); blob(0.26, 0.1, 22, '#6a6d71');
+    quad(c, [floorPt(0.0, 0.45), floorPt(0.12, 0.42), floorPt(0.16, 0.6), floorPt(0.02, 0.63)], '#cfccc2');
+    quad(c, [floorPt(0.02, 0.47), floorPt(0.1, 0.45), floorPt(0.12, 0.52), floorPt(0.04, 0.54)], '#55555a');
+    [[0.78, 0.95, 18], [0.6, 1.08, 14], [0.86, 0.88, 12], [0.42, 1.15, 9]].forEach(([u, v, r]) => { blob(u, v, r, '#dcdcd8'); blob(u + 0.005, v - 0.005, r * 0.6, '#f0f0ec'); });
+    quad(c, [floorPt(0.82, 1.1), floorPt(0.98, 1.05), floorPt(1.0, 1.22), floorPt(0.85, 1.27)], '#c9c2b4');
+    quad(c, [floorPt(0.85, 1.12), floorPt(0.95, 1.09), floorPt(0.96, 1.15), floorPt(0.86, 1.18)], '#7a2a22');
+    blob(0.97, 0.82, 40, '#4a4c52');
 
-    // 壁掛け時計
-    const cp = P(0.95, -1.35, BACK), cr = 0.17 * U * depthF(BACK);
-    ctx.fillStyle = shade(70, 70, 70, BACK);
-    ctx.beginPath(); ctx.arc(cp[0], cp[1], cr, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = shade(120, 118, 110, BACK);
-    ctx.beginPath(); ctx.arc(cp[0], cp[1], cr * 0.82, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = shade(20, 20, 20, BACK);
-    ctx.lineWidth = Math.max(1, cr * 0.08);
-    const sec = now / 1000;
-    [[-Math.PI / 2 + 0.6, 0.45], [-Math.PI / 2 + 4.1, 0.65], [sec % 60 / 60 * Math.PI * 2 - Math.PI / 2, 0.72]].forEach(([a, l]) => {
-      ctx.beginPath(); ctx.moveTo(cp[0], cp[1]); ctx.lineTo(cp[0] + Math.cos(a) * cr * l, cp[1] + Math.sin(a) * cr * l); ctx.stroke();
-    });
+    // 天井の蛍光灯からの光（中央がやや明るい）
+    const rl = c.createRadialGradient(560, 760, 40, 560, 900, 800);
+    rl.addColorStop(0, 'rgba(230,225,200,0.14)');
+    rl.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = rl; c.fillRect(0, 0, REF_W, REF_H);
+    // 全体を少し暗く・青く
+    c.fillStyle = 'rgba(10,18,28,0.32)';
+    c.fillRect(0, 0, REF_W, REF_H);
+    c.restore();
 
-    // 右壁のドア
-    poly([P(WALL, -0.95, 1.55), P(WALL, -0.95, 2.05), P(WALL, FLOOR, 2.05), P(WALL, FLOOR, 1.55)], shade(46, 38, 32, 1.8, 0.7));
-    ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 1.5;
-    poly([P(WALL, -0.95, 1.55), P(WALL, -0.95, 2.05), P(WALL, FLOOR, 2.05), P(WALL, FLOOR, 1.55)]);
-    ctx.stroke();
-    const kn = P(WALL, 0.2, 1.62);
-    ctx.fillStyle = shade(120, 110, 90, 1.6);
-    ctx.beginPath(); ctx.arc(kn[0], kn[1], Math.max(1.5, 0.03 * U * depthF(1.62)), 0, Math.PI * 2); ctx.fill();
-
-    // ソファ
-    const SC = [52, 50, 54];
-    box(-1.0, 1.0, -0.5, FLOOR, 2.22, 2.38, SC);                 // 背もたれ
-    box(-1.0, 1.0, 0.45, FLOOR, 1.98, 2.22, SC, { top: 1.25 });   // 座面
-    box(-1.15, -0.98, 0.05, FLOOR, 1.98, 2.38, SC);               // 肘掛け左
-    box(0.98, 1.15, 0.05, FLOOR, 1.98, 2.38, SC);                 // 肘掛け右
-    ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 1;
-    { const a = P(0, -0.45, 2.22), b = P(0, 0.45, 2.22), c = P(0, 0.45, 1.98);
-      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.lineTo(c[0], c[1]); ctx.stroke(); }
-    // クッション
-    box(-0.85, -0.45, -0.15, 0.45, 2.12, 2.22, [80, 70, 62]);
-
-    if (showResident) drawResident(now, residentFear);
-
-    // ローテーブル
-    const TC = [64, 48, 36];
-    [[-0.55, 1.3], [0.5, 1.3], [-0.55, 1.58], [0.5, 1.58]].forEach(([x, z]) => box(x, x + 0.05, 0.98, FLOOR, z, z + 0.05, TC));
-    box(-0.6, 0.6, 0.92, 0.98, 1.28, 1.65, TC, { top: 1.3 });
-    // マグカップ・リモコン
-    box(0.22, 0.34, 0.78, 0.92, 1.42, 1.52, [150, 150, 145], { top: 0.6 });
-    box(-0.35, -0.05, 0.89, 0.92, 1.45, 1.52, [24, 24, 26]);
-    // 床の雑誌
-    box(-1.3, -0.95, 1.22, FLOOR, 1.15, 1.4, [110, 100, 92], { top: 1.0 });
+    drawTVBezel(c);
+    return cv;
   }
 
-  function drawCurtain(x0, x1, now) {
-    const sway = Math.sin(now / 1900) * 0.02;
-    const folds = 5;
-    for (let i = 0; i < folds; i++) {
-      const a = x0 + (x1 - x0) * (i / folds), b = x0 + (x1 - x0) * ((i + 1) / folds);
-      const k = i % 2 ? 0.7 : 1.0;
-      poly([P(a, -1.75, BACK - 0.02), P(b, -1.75, BACK - 0.02), P(b + sway, 0.1, BACK - 0.02), P(a + sway, 0.1, BACK - 0.02)],
-        shade(48, 52, 64, BACK, k));
+  // ブラウン管のフチ（内側から見ている）
+  function drawTVBezel(c) {
+    c.save();
+    c.beginPath();
+    c.rect(0, 175, REF_W, REF_H - 175);
+    rrect(c, GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0, GLASS.r);
+    const g = c.createLinearGradient(0, 175, 0, REF_H);
+    g.addColorStop(0, '#3a4549');
+    g.addColorStop(0.12, '#6f7e83');
+    g.addColorStop(0.5, '#62727a');
+    g.addColorStop(0.78, '#55636a');
+    g.addColorStop(0.87, '#262d30');
+    g.addColorStop(1, '#111416');
+    c.fillStyle = g;
+    c.fill('evenodd');
+    c.restore();
+    // ガラスの縁の段差（ハイライトと影）
+    c.save();
+    c.beginPath(); rrect(c, GLASS.x0 - 18, GLASS.y0 - 18, GLASS.x1 - GLASS.x0 + 36, GLASS.y1 - GLASS.y0 + 36, GLASS.r + 18);
+    c.strokeStyle = 'rgba(170,195,205,0.22)'; c.lineWidth = 5; c.stroke();
+    c.beginPath(); rrect(c, GLASS.x0 - 4, GLASS.y0 - 4, GLASS.x1 - GLASS.x0 + 8, GLASS.y1 - GLASS.y0 + 8, GLASS.r + 4);
+    c.strokeStyle = 'rgba(0,0,0,0.75)'; c.lineWidth = 10; c.stroke();
+    // ガラスのふくらみ：縁ほど暗い
+    c.beginPath(); rrect(c, GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0, GLASS.r); c.clip();
+    for (let i = 0; i < 6; i++) {
+      c.beginPath(); rrect(c, GLASS.x0 + i * 8, GLASS.y0 + i * 8, GLASS.x1 - GLASS.x0 - i * 16, GLASS.y1 - GLASS.y0 - i * 16, GLASS.r);
+      c.strokeStyle = `rgba(0,0,0,${0.22 - i * 0.03})`; c.lineWidth = 16; c.stroke();
     }
+    const gl = c.createLinearGradient(GLASS.x0, GLASS.y0, GLASS.x0 + 500, GLASS.y0 + 700);
+    gl.addColorStop(0, 'rgba(200,225,235,0.10)'); gl.addColorStop(1, 'rgba(200,225,235,0)');
+    c.fillStyle = gl; c.fillRect(GLASS.x0, GLASS.y0, 600, 800);
+    c.restore();
+    // 下部の操作部
+    c.fillStyle = 'rgba(0,0,0,0.35)';
+    c.fillRect(0, 1800, REF_W, 6);
+    for (let i = 0; i < 4; i++) { c.fillStyle = '#1a1f22'; c.fillRect(820 + i * 50, 1860, 30, 12); }
   }
 
-  // 部屋の住人（ソファに座ってテレビを見ている）
-  function drawResident(now, fear) {
-    const z = 2.12;
-    const f = depthF(z) * U;
-    const shake = fear > 0 ? Math.sin(now / 35) * fear * 0.012 : 0;
-    const lean = fear * 0.12;
-    const hx = 0.3 + shake, hy = -0.1 - lean * 0.6;
-    const [bx, by] = P(0.3, 0.45, z);
-    const [nx, ny] = P(hx, hy + 0.2, z);
-    const [hdx, hdy] = P(hx, hy, z - lean);
-
-    // 胴体
-    const tw = 0.24 * f;
-    ctx.fillStyle = shade(40, 44, 52, z, 1.1);
-    ctx.beginPath();
-    ctx.moveTo(bx - tw, by);
-    ctx.quadraticCurveTo(bx - tw * 1.05, ny + 0.05 * f, nx - tw * 0.9, ny + 0.06 * f);
-    ctx.quadraticCurveTo(nx, ny - 0.02 * f, nx + tw * 0.9, ny + 0.06 * f);
-    ctx.quadraticCurveTo(bx + tw * 1.05, ny + 0.05 * f, bx + tw, by);
-    ctx.closePath();
-    ctx.fill();
-    // 脚（座面から前へ）
-    box(0.12, 0.27, 0.42, 0.55, 1.88, 2.12, [34, 36, 44]);
-    box(0.33, 0.48, 0.42, 0.55, 1.88, 2.12, [34, 36, 44]);
-    box(0.12, 0.27, 0.55, FLOOR, 1.86, 1.95, [34, 36, 44]);
-    box(0.33, 0.48, 0.55, FLOOR, 1.86, 1.95, [34, 36, 44]);
-
-    // 顔（テレビの光で青白く照らされている）
-    const hr = 0.12 * depthF(z - lean) * U;
-    const fg = ctx.createRadialGradient(hdx, hdy + hr * 0.2, hr * 0.1, hdx, hdy, hr * 1.1);
-    fg.addColorStop(0, shade(150, 155, 165, z, 1.15));
-    fg.addColorStop(1, shade(60, 64, 72, z));
-    ctx.fillStyle = fg;
-    ctx.beginPath(); ctx.ellipse(hdx, hdy, hr * 0.85, hr, 0, 0, Math.PI * 2); ctx.fill();
-    // 髪
-    ctx.fillStyle = shade(14, 14, 16, z);
-    ctx.beginPath(); ctx.ellipse(hdx, hdy - hr * 0.35, hr * 0.92, hr * 0.72, 0, Math.PI, Math.PI * 2); ctx.fill();
-    // 目と口（恐怖で大きくなる）
-    ctx.fillStyle = 'rgba(10,10,12,0.85)';
-    const eo = 1 + fear * 0.8;
-    ctx.beginPath(); ctx.ellipse(hdx - hr * 0.32, hdy + hr * 0.05, hr * 0.09 * eo, hr * 0.06 * eo, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(hdx + hr * 0.32, hdy + hr * 0.05, hr * 0.09 * eo, hr * 0.06 * eo, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(hdx, hdy + hr * 0.5, hr * (0.1 + fear * 0.08), hr * (0.03 + fear * 0.17), 0, 0, Math.PI * 2); ctx.fill();
-
-    // 腕（怖くなると顔の前へ）
-    ctx.strokeStyle = shade(40, 44, 52, z, 1.1);
-    ctx.lineCap = 'round';
-    ctx.lineWidth = 0.08 * f;
-    const sh = [[nx - tw * 0.85, ny + 0.1 * f], [nx + tw * 0.85, ny + 0.1 * f]];
-    sh.forEach(([sx, sy], i) => {
-      const side = i ? 1 : -1;
-      const rest = P(0.3 + side * 0.16, 0.5, 1.98);
-      const up = [hdx + side * hr * 0.55, hdy + hr * 0.6];
-      const t = clamp((fear - 0.35) / 0.4, 0, 1);
-      const ex = rest[0] + (up[0] - rest[0]) * t, ey = rest[1] + (up[1] - rest[1]) * t;
-      const elx = (sx + ex) / 2 + side * 0.12 * f, ely = (sy + ey) / 2 + 0.08 * f;
-      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.quadraticCurveTo(elx, ely, ex, ey); ctx.stroke();
-      ctx.fillStyle = shade(150, 150, 155, z, 0.9);
-      ctx.beginPath(); ctx.arc(ex, ey, 0.045 * f, 0, Math.PI * 2); ctx.fill();
-    });
-    ctx.lineCap = 'butt';
+  // ローテーブル（霊媒師より手前に描くので別レイヤー。背景画像を使う場合は描かない）
+  function drawTable(c) {
+    const u0 = 0.2, u1 = 0.8, v0 = 0.36, v1 = 0.62, h = 0.34, th = 0.045;
+    const leg = (u, v) => {
+      const t = upPt(u, v, h - th), b = floorPt(u, v), w = 0.022 * MPX * dScale(v);
+      c.fillStyle = '#20160f'; c.fillRect(t[0] - w / 2, t[1], w, b[1] - t[1]);
+    };
+    leg(u0 + 0.03, v0 + 0.03); leg(u1 - 0.03, v0 + 0.03);
+    // 天板の下の影
+    quad(c, [floorPt(u0, v0), floorPt(u1, v0), floorPt(u1, v1), floorPt(u0, v1)], 'rgba(0,0,0,0.35)');
+    leg(u0 + 0.03, v1 - 0.03); leg(u1 - 0.03, v1 - 0.03);
+    const top = [upPt(u0, v0, h), upPt(u1, v0, h), upPt(u1, v1, h), upPt(u0, v1, h)];
+    const tg = c.createLinearGradient(0, top[0][1], 0, top[2][1]);
+    tg.addColorStop(0, '#3a2b1f'); tg.addColorStop(0.5, '#4a3726'); tg.addColorStop(1, '#2e2117');
+    quad(c, top, tg);
+    quad(c, [top[3], top[2], upPt(u1, v1, h - th), upPt(u0, v1, h - th)], '#1d140d');
+    // 天板の上の物
+    const onTop = (a, b, cc, d, col) => quad(c, [upPt(lerp(u0, u1, a), lerp(v0, v1, b), h), upPt(lerp(u0, u1, cc), lerp(v0, v1, b), h),
+      upPt(lerp(u0, u1, cc), lerp(v0, v1, d), h), upPt(lerp(u0, u1, a), lerp(v0, v1, d), h)], col);
+    onTop(0.08, 0.05, 0.36, 0.3, '#d8cfb8'); onTop(0.1, 0.07, 0.34, 0.28, '#7d3a2a');
+    onTop(0.55, 0.1, 0.8, 0.32, '#cfc6b0'); onTop(0.58, 0.13, 0.78, 0.3, '#4a5a6a');
+    onTop(0.7, 0.25, 0.96, 0.5, '#d4ccb6'); onTop(0.72, 0.28, 0.94, 0.48, '#a0583a');
+    onTop(0.05, 0.6, 0.38, 0.92, '#ddd6c2'); onTop(0.08, 0.63, 0.35, 0.9, '#4e6a7e');
+    onTop(0.58, 0.62, 0.8, 0.72, '#111214');
+    onTop(0.45, 0.35, 0.5, 0.42, '#e8e6e0');
   }
 
-  // テレビの光が部屋を照らす（手前ほど明るい）＋周辺減光
-  function drawRoomLight() {
-    ctx.globalCompositeOperation = 'lighter';
-    const g = ctx.createRadialGradient(W / 2, H * 1.05, 0, W / 2, H * 1.05, H * 0.95);
-    g.addColorStop(0, `rgba(90,120,170,${0.22 * flick})`);
-    g.addColorStop(1, 'rgba(90,120,170,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-    ctx.globalCompositeOperation = 'source-over';
+  // 霊媒師（お札を構えて立っている）。ref座標で描く
+  function drawExorcist(c, now, intensity) {
+    const br = Math.sin(now / 900) * 2.5;
+    const sway = Math.sin(now / 1400) * 4;
+    const tr = intensity * (Math.sin(now / 37) * 2 + Math.sin(now / 23) * 1.5);
+    c.save();
+    c.translate(MAN.x, MAN.y);
+    c.translate(575, 1146); c.scale(MAN.scale, MAN.scale); c.translate(-575, -1146);
+    c.beginPath(); c.rect(0, 0, REF_W, MAN.clipY); c.clip();
+    c.translate(sway, 0);
+
+    const skin = (x0, y0, x1, y1) => { const g = c.createLinearGradient(x0, y0, x1, y1); g.addColorStop(0, '#9a7a62'); g.addColorStop(1, '#5e4636'); return g; };
+
+    // 襖に落ちる影
+    c.save();
+    c.fillStyle = 'rgba(15,12,10,0.28)';
+    c.translate(-95, -25);
+    c.beginPath(); c.ellipse(590, 712, 44, 52, 0, 0, Math.PI * 2); c.fill();
+    quad(c, [[470, 790], [710, 790], [740, 1160], [440, 1160]]);
+    c.fill();
+    quad(c, [[480, 800], [440, 700], [410, 650], [460, 640], [500, 760]]);
+    c.fill();
+    c.restore();
+
+    // 袴
+    const hk = c.createLinearGradient(440, 960, 730, 1190);
+    hk.addColorStop(0, '#1d2130'); hk.addColorStop(0.5, '#252a3b'); hk.addColorStop(1, '#13151e');
+    quad(c, [[478, 955], [700, 955], [735, 1200], [430, 1200]], hk);
+    c.strokeStyle = 'rgba(0,0,0,0.45)'; c.lineWidth = 3;
+    [[530, 960, 505, 1200], [575, 962, 575, 1200], [620, 962, 650, 1200], [665, 960, 700, 1200]].forEach(([a, b, d, e]) => { c.beginPath(); c.moveTo(a, b); c.lineTo(d, e); c.stroke(); });
+    c.fillStyle = '#1a1c26'; c.fillRect(478, 945, 222, 22);
+
+    // 左袖（画面右・前に突き出した腕）
+    const sl = c.createLinearGradient(660, 800, 760, 1060);
+    sl.addColorStop(0, '#c7bfac'); sl.addColorStop(1, '#8e8776');
+    quad(c, [[680, 795 + br], [722, 860], [748, 1050], [700, 1065], [672, 1000], [650, 900]], sl);
+    // 胴（白っぽい着物）
+    const kg = c.createLinearGradient(480, 790, 700, 960);
+    kg.addColorStop(0, '#d4ccb8'); kg.addColorStop(0.6, '#bfb7a3'); kg.addColorStop(1, '#948c79');
+    c.fillStyle = kg;
+    c.beginPath();
+    c.moveTo(488, 802 + br); c.quadraticCurveTo(590, 775 + br, 692, 797 + br);
+    c.lineTo(704, 960); c.lineTo(474, 960); c.closePath(); c.fill();
+    // 着物のしわ・汚れ
+    c.strokeStyle = 'rgba(90,80,65,0.45)'; c.lineWidth = 2.5;
+    [[510, 830, 540, 950], [655, 830, 640, 950], [600, 880, 620, 955]].forEach(([a, b, d, e]) => { c.beginPath(); c.moveTo(a, b); c.quadraticCurveTo((a + d) / 2 + 10, (b + e) / 2, d, e); c.stroke(); });
+    // 襟（V字、下の黒い肌着）
+    quad(c, [[562, 778 + br], [620, 778 + br], [598, 880]], '#4a3a2e');
+    c.strokeStyle = '#efe9da'; c.lineWidth = 9;
+    c.beginPath(); c.moveTo(552, 780 + br); c.lineTo(612, 905); c.stroke();
+    c.beginPath(); c.moveTo(630, 780 + br); c.lineTo(594, 860); c.stroke();
+    // 縄（肩から斜めに）
+    c.strokeStyle = '#8a6e44'; c.lineWidth = 11;
+    c.beginPath(); c.moveTo(642, 785 + br); c.quadraticCurveTo(690, 830, 700, 900); c.stroke();
+    c.strokeStyle = 'rgba(50,35,20,0.6)'; c.lineWidth = 2;
+    for (let i = 0; i < 10; i++) { const t = i / 10; const x = lerp(645, 700, t), y = lerp(788, 895, t) - Math.sin(t * 3) * 10; c.beginPath(); c.moveTo(x - 5, y - 3); c.lineTo(x + 5, y + 3); c.stroke(); }
+
+    // 数珠の首飾り
+    for (let i = 0; i <= 26; i++) {
+      const a = lerp(-0.25, Math.PI + 0.25, i / 26);
+      const x = 593 + Math.cos(a) * 68, y = 800 + br + Math.sin(a) * 105;
+      if (y < 790 + br) continue;
+      const bg = c.createRadialGradient(x - 3, y - 3, 1, x, y, 10);
+      bg.addColorStop(0, '#9a6a48'); bg.addColorStop(1, '#3a1f12');
+      c.fillStyle = bg; c.beginPath(); c.arc(x, y, 9.5, 0, Math.PI * 2); c.fill();
+    }
+
+    // 右腕（画面左）：お札を高く掲げる
+    const hx = 425 + tr * 0.6, hy = 768 - intensity * 35 + tr;
+    // 垂れる袖
+    const sr = c.createLinearGradient(420, 800, 510, 990);
+    sr.addColorStop(0, '#cbc3af'); sr.addColorStop(1, '#8a8371');
+    quad(c, [[492, 800 + br], [458, 840], [425, 900], [418, 985], [470, 995], [505, 900]], sr);
+    c.strokeStyle = skin(460, 880, 430, 790); c.lineCap = 'round'; c.lineWidth = 26;
+    c.beginPath(); c.moveTo(455, 880); c.lineTo(hx + 8, hy + 22); c.stroke();
+    // 腕の数珠
+    for (let i = 0; i < 7; i++) { c.fillStyle = i % 2 ? '#4a2a18' : '#5c3520'; c.beginPath(); c.arc(hx - 4 + i * 5.5, hy + 40 - i * 1.5, 6.5, 0, Math.PI * 2); c.fill(); }
+    // お札
+    c.save();
+    c.translate(hx + 5, hy - 30); c.rotate(-0.14);
+    c.fillStyle = '#e9dfc6'; c.fillRect(-17, -48, 34, 96);
+    c.strokeStyle = 'rgba(120,100,70,0.5)'; c.lineWidth = 1.5; c.strokeRect(-17, -48, 34, 96);
+    c.fillStyle = '#231a14';
+    for (let i = 0; i < 6; i++) c.fillRect(-7 + rand(-1, 1) * 0, -40 + i * 13, 14 - (i % 2) * 5, 4 + (i % 3));
+    c.fillStyle = '#9b2a20'; c.fillRect(-8, 26, 16, 14);
+    c.restore();
+    // 拳
+    c.fillStyle = skin(hx - 18, hy, hx + 18, hy + 30);
+    c.beginPath(); c.ellipse(hx + 6, hy + 10, 20, 24, -0.2, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = 'rgba(40,28,20,0.6)'; c.lineWidth = 2;
+    for (let i = 0; i < 3; i++) { c.beginPath(); c.moveTo(hx - 6, hy + 2 + i * 8); c.lineTo(hx + 14, hy + i * 8); c.stroke(); }
+
+    // 左腕（画面右）：前へ指さす
+    c.strokeStyle = skin(660, 930, 640, 990); c.lineWidth = 28;
+    c.beginPath(); c.moveTo(680, 950); c.lineTo(645, 985 + tr * 0.3); c.stroke();
+    for (let i = 0; i < 7; i++) { c.fillStyle = i % 2 ? '#4a2a18' : '#5c3520'; c.beginPath(); c.arc(678 - i * 4, 958 + i * 3, 7, 0, Math.PI * 2); c.fill(); }
+    c.fillStyle = skin(620, 970, 660, 1010);
+    c.beginPath(); c.ellipse(640, 990 + tr * 0.3, 20, 17, 0.3, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = '#7a5c48'; c.lineWidth = 9;
+    c.beginPath(); c.moveTo(628, 992 + tr * 0.3); c.lineTo(606, 1010 + tr * 0.3); c.stroke();
+    c.lineCap = 'butt';
+
+    // 首と頭
+    c.fillStyle = skin(570, 745, 615, 790);
+    c.fillRect(570, 745 + br, 46, 45);
+    const hg = c.createRadialGradient(582, 700 + br, 8, 592, 715 + br, 55);
+    hg.addColorStop(0, '#a6856b'); hg.addColorStop(0.7, '#7a5d48'); hg.addColorStop(1, '#4a3628');
+    c.fillStyle = hg;
+    c.beginPath(); c.ellipse(592, 714 + br, 37, 47, 0, 0, Math.PI * 2); c.fill();
+    // 耳
+    c.fillStyle = '#6e5240';
+    c.beginPath(); c.ellipse(554, 720 + br, 7, 13, 0, 0, Math.PI * 2); c.fill();
+    c.beginPath(); c.ellipse(630, 720 + br, 7, 13, 0, 0, Math.PI * 2); c.fill();
+    // 髪（後ろでまとめた髷）
+    c.fillStyle = '#16120f';
+    c.beginPath(); c.ellipse(592, 690 + br, 40, 30, 0, Math.PI * 1.02, Math.PI * 1.98); c.fill();
+    c.beginPath(); c.ellipse(592, 676 + br, 38, 18, 0, 0, Math.PI * 2); c.fill();
+    c.beginPath(); c.ellipse(593, 650 + br, 12, 14, 0, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = 'rgba(160,150,140,0.35)'; c.lineWidth = 1.5;
+    for (let i = 0; i < 6; i++) { c.beginPath(); c.moveTo(560 + i * 12, 690 + br); c.quadraticCurveTo(580 + i * 5, 665 + br, 593, 652 + br); c.stroke(); }
+    // 顔：険しい眉・目・ひげ
+    c.strokeStyle = '#1c1410'; c.lineWidth = 5; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(568, 700 + br); c.lineTo(587, 706 + br); c.stroke();
+    c.beginPath(); c.moveTo(616, 700 + br); c.lineTo(597, 706 + br); c.stroke();
+    c.fillStyle = '#120c09';
+    c.beginPath(); c.ellipse(577, 715 + br, 5.5, 3, 0, 0, Math.PI * 2); c.fill();
+    c.beginPath(); c.ellipse(607, 715 + br, 5.5, 3, 0, 0, Math.PI * 2); c.fill();
+    c.fillStyle = 'rgba(40,25,18,0.35)';
+    c.beginPath(); c.moveTo(592, 712 + br); c.lineTo(586, 738 + br); c.lineTo(598, 738 + br); c.closePath(); c.fill();
+    c.fillStyle = 'rgba(30,24,20,0.55)';
+    c.beginPath(); c.ellipse(592, 752 + br, 20, 12, 0, 0, Math.PI * 2); c.fill();
+    const mouth = 1.5 + Math.max(0, Math.sin(now / 140)) * 3 * (0.4 + intensity);
+    c.strokeStyle = '#140c08'; c.lineWidth = mouth;
+    c.beginPath(); c.moveTo(582, 750 + br); c.lineTo(602, 750 + br); c.stroke();
+    c.lineCap = 'butt';
+    c.restore();
   }
 
-  // ブラウン管の内側から見たフチ（カメラが前に出ると後ろへ流れていく）
-  function drawBezel() {
-    const z = 0.42;
-    if (z - camZ < 0.06) return;
-    const a = P(-0.39, -0.68, z), b = P(0.39, 0.98, z);
-    const r = 0.18 * U * depthF(z);
-    if (a[0] < -W * 3) return;
+  // 表示倍率：這い出しゲージに応じて FOCUS へ寄っていく
+  function computeView(g, bob) {
+    // 最初はブラウン管のフチ（左右）まで画面に収める
+    const s0 = Math.min(H / REF_H, W / (GLASS.x1 - GLASS.x0 + 240));
+    const ox0 = (W - REF_W * s0) / 2;
+    const z = 1 + 1.25 * Math.pow(g, 1.15);
+    const fx0 = ox0 + FOCUS.x * s0, fy0 = FOCUS.y * s0;
+    const fx = lerp(fx0, W / 2, g), fy = lerp(fy0, H * 0.46, g) + bob;
+    const s = s0 * z;
+    view = { s0, s, ox: fx - FOCUS.x * s, oy: fy - FOCUS.y * s };
+  }
+  function toScreenY(refY) { return view.oy + refY * view.s; }
+
+  function drawScene(now, showMan, intensity) {
+    if (!bgImg && !bgCanvas) bgCanvas = renderRoomBG();
     ctx.save();
-    ctx.beginPath();
-    ctx.rect(-W, -H, W * 3, H * 3);
-    roundRectPath(a[0], a[1], b[0] - a[0], b[1] - a[1], r);
-    const bg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H));
-    bg.addColorStop(0, '#0b0c0e');
-    bg.addColorStop(1, '#020203');
-    ctx.fillStyle = bg;
-    ctx.fill('evenodd');
-    // 内側のガラスの縁のハイライト
-    roundRectPath(a[0], a[1], b[0] - a[0], b[1] - a[1], r);
-    ctx.strokeStyle = 'rgba(150,175,210,0.18)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    ctx.setTransform(DPR * view.s, 0, 0, DPR * view.s, DPR * view.ox, DPR * view.oy);
+    ctx.drawImage(bgImg || bgCanvas, 0, 0, REF_W, REF_H);
+    if (showMan) drawExorcist(ctx, now, intensity);
+    if (!bgImg) {
+      // テーブルとフチは霊媒師より手前
+      ctx.save();
+      ctx.beginPath(); rrect(ctx, GLASS.x0, GLASS.y0, GLASS.x1 - GLASS.x0, GLASS.y1 - GLASS.y0, GLASS.r); ctx.clip();
+      drawTable(ctx);
+      ctx.restore();
+    }
     ctx.restore();
+    // 蛍光灯のちらつき
+    ctx.fillStyle = `rgba(0,0,0,${clamp(0.08 + (1 - flick) * 1.2, 0, 0.3)})`;
+    ctx.fillRect(0, 0, W, H);
   }
 
-  function roundRectPath(x, y, w, h, r) {
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
-  }
+  function roundRectPath(x, y, w, h, r) { rrect(ctx, x, y, w, h, r); }
+
+  let flick = 1;
 
   // ===== 怨霊の手（一人称視点） =====
   function drawArmAndHand(side, reach, scale, now) {
     const s = Math.min(W, H) / 390 * scale;
     const hx = W / 2 + side * W * (0.19 + reach * 0.03);
-    const hy = H * (0.9 - reach * 0.16);
+    // 最初はブラウン管のフチをつかみ、這うほど畳の上へ
+    const edgeY = toScreenY(GLASS.y1);
+    const hy = Math.min(edgeY + 38 * s, H * 0.88) - reach * H * 0.13;
     const tremble = Math.sin(now / 47 + side) * 0.8 + Math.sin(now / 13 + side * 2) * 0.4;
     const x = hx + tremble, y = hy;
 
@@ -634,9 +816,9 @@
 
     // 手の甲
     const palmG = ctx.createRadialGradient(inner * 4 * s, -6 * s, 2 * s, 0, 4 * s, 36 * s);
-    palmG.addColorStop(0, '#c9d1d5');
-    palmG.addColorStop(0.65, '#9fa9b0');
-    palmG.addColorStop(1, '#5c666d');
+    palmG.addColorStop(0, '#d2d4d0');
+    palmG.addColorStop(0.65, '#a3a8a5');
+    palmG.addColorStop(1, '#5b625f');
     ctx.fillStyle = palmG;
     ctx.beginPath();
     ctx.moveTo(-15 * s, 34 * s);
@@ -687,14 +869,17 @@
       for (let k = R.length - 1; k >= 0; k--) ctx.lineTo(R[k][0], R[k][1]);
       ctx.closePath();
       const fg = ctx.createLinearGradient(L[0][0], L[0][1], R[0][0], R[0][1]);
-      fg.addColorStop(0, '#c6ced3');
-      fg.addColorStop(0.55, '#a3adb4');
-      fg.addColorStop(1, '#6c767d');
+      fg.addColorStop(0, '#cfd2ce');
+      fg.addColorStop(0.55, '#a6aba8');
+      fg.addColorStop(1, '#6a716e');
       ctx.fillStyle = fg;
       ctx.fill();
       ctx.strokeStyle = 'rgba(30,35,40,0.75)';
       ctx.lineWidth = 1.1 * s;
       ctx.stroke();
+      // 濡れた光
+      ctx.fillStyle = 'rgba(240,248,255,0.55)';
+      ctx.beginPath(); ctx.ellipse(pts[1][0] - 1.5 * s, pts[1][1] + 3 * s, 1.3 * s, 2.4 * s, 0, 0, Math.PI * 2); ctx.fill();
       // 関節のしわ
       ctx.strokeStyle = 'rgba(50,58,66,0.55)';
       ctx.lineWidth = 0.9 * s;
@@ -746,9 +931,9 @@
 
   function drawHands(now) {
     const g = gauge / 100;
-    const scale = 1 + g * 0.35;
-    const rL = (1 - Math.cos(crawlPhase)) / 2;
-    const rR = (1 - Math.cos(crawlPhase + Math.PI)) / 2;
+    const scale = 0.95 + g * 0.35;
+    const rL = (1 - Math.cos(crawlPhase)) / 2 * 0.85;
+    const rR = (1 - Math.cos(crawlPhase + Math.PI)) / 2 * 0.85 + (state === 'title' ? 0.15 : 0);
     // 奥にある手から描く
     if (rL < rR) { drawArmAndHand(-1, rL, scale, now); drawArmAndHand(1, rR, scale, now); }
     else { drawArmAndHand(1, rR, scale, now); drawArmAndHand(-1, rL, scale, now); }
@@ -793,6 +978,50 @@
     ctx.lineCap = 'butt';
   }
 
+  // フチに垂れかかる濡れた黒髪
+  function drawLipHair() {
+    const edgeY = toScreenY(GLASS.y1);
+    if (edgeY > H + 10) return;
+    ctx.lineCap = 'round';
+    for (const h of lipHair) {
+      const x = h.x * W, top = edgeY + h.top;
+      const sw = Math.sin(hairT * 0.7 + h.phase) * 4;
+      ctx.strokeStyle = `rgba(4,4,6,${h.alpha})`;
+      ctx.lineWidth = h.w;
+      ctx.beginPath();
+      ctx.moveTo(x + h.bend, H + 20);
+      ctx.bezierCurveTo(x + h.bend * 0.6, lerp(H, top, 0.4), x + sw, lerp(H, top, 0.8), x + sw * 0.5, top);
+      ctx.stroke();
+      if (h.w > 2) {
+        ctx.strokeStyle = 'rgba(170,190,210,0.12)';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+    }
+    ctx.lineCap = 'butt';
+  }
+
+  // 一度縮小してから引き伸ばし、アナログ放送のような荒い画質にする
+  function roughen() {
+    lowCtx.imageSmoothingEnabled = true;
+    lowCtx.drawImage(canvas, 0, 0, lowCanvas.width, lowCanvas.height);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(lowCanvas, 0, 0, W, H);
+    // ゴースト（像のにじみ・二重写り）
+    ctx.globalAlpha = 0.16;
+    ctx.globalCompositeOperation = 'screen';
+    ctx.drawImage(lowCanvas, 4, 0, W, H);
+    ctx.globalAlpha = 0.1;
+    ctx.drawImage(lowCanvas, -2, 1, W, H);
+    // 青緑寄りの色かぶり
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.fillStyle = 'rgba(40,80,95,0.35)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
   // ===== ブラウン管の質感 =====
   function drawCRT(now, noiseAmount) {
     // 砂嵐
@@ -834,7 +1063,7 @@
     // 周辺減光（ブラウン管の丸み）
     const v = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.hypot(W, H) * 0.58);
     v.addColorStop(0, 'rgba(0,0,0,0)');
-    v.addColorStop(1, 'rgba(0,0,0,0.75)');
+    v.addColorStop(1, 'rgba(0,0,0,0.55)');
     ctx.fillStyle = v;
     ctx.fillRect(0, 0, W, H);
   }
@@ -956,35 +1185,35 @@
     buttonRect = null;
 
     const g = gauge / 100;
-    flick = 0.92 + Math.sin(now / 83) * 0.03 + (Math.random() - 0.5) * 0.06;
+    flick = 0.94 + Math.sin(now / 83) * 0.02 + (Math.random() - 0.5) * 0.05;
+    const bob = state === 'playing' ? Math.sin(crawlPhase * 2) * H * 0.006 : 0;
+    computeView(state === 'title' ? 0 : g, bob);
 
-    // カメラ：這うほど画面の外へ前進し、床に近づく
-    let bob = 0;
-    if (state === 'playing') bob = Math.sin(crawlPhase * 2) * 0.025;
-    if (state === 'title') { camZ = 0; camY = 0; camX = 0; }
-    else { camZ = g * 0.85; camY = g * 0.45 + bob; camX = Math.sin(crawlPhase) * 0.03; }
-
-    ctx.fillStyle = '#000';
+    ctx.fillStyle = '#111416'; // 背景の下に余白が出たらテレビ本体の色で埋める
     ctx.fillRect(0, 0, W, H);
 
-    const fear = state === 'playing' ? clamp((g - 0.45) / 0.5, 0, 1) : 0;
-    drawRoom(now, state !== 'clear', fear);
-    drawRoomLight();
-    drawBezel();
+    const intensity = state === 'playing' ? clamp((g - 0.3) / 0.6, 0, 1) : 0;
+    drawScene(now, state !== 'clear', intensity);
 
     if (state === 'title') {
-      drawHair(0.55);
-      drawCRT(now, 0.32);
+      drawHands(now);
+      drawLipHair();
+      drawHair(0.5);
+      roughen();
+      drawCRT(now, 0.36);
       drawTitleUI(now);
     } else if (state === 'playing') {
       drawHands(now);
-      drawHair(1 - g * 0.25);
-      drawCRT(now, holding ? 0.2 : 0.13);
+      drawLipHair();
+      drawHair(0.8 - g * 0.2);
+      roughen();
+      drawCRT(now, holding ? 0.3 : 0.22);
       drawPlayUI(now);
     } else {
-      // クリア：白飛び → 砂嵐 → 結果
+      // クリア：白飛び → 砂嵐 → 結果（霊媒師は逃げた）
       const t = now - clearAt;
-      drawCRT(now, t < 900 ? 0.9 - t / 1500 : 0.12);
+      roughen();
+      drawCRT(now, t < 900 ? 1 - t / 1400 : 0.26);
       if (t < 260) {
         ctx.fillStyle = `rgba(235,242,255,${1 - t / 260})`;
         ctx.fillRect(0, 0, W, H);
@@ -994,6 +1223,7 @@
     drawMute();
     requestAnimationFrame(loop);
   }
+  resize();
   requestAnimationFrame(loop);
 })();
 </script>
