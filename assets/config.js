@@ -34,13 +34,19 @@ window.TV_ONNEN_ASSETS = {
   foreground: 'assets/foreground.png',
 
   // 怨霊の手：背景が透明なPNG。右手の画像を用意すれば、左手は左右反転して使う
-  hands: {
-    grip: 'assets/hand_grip.png',   // フチや床をつかんでいる手
-    reach: 'assets/hand_reach.png', // 前に伸ばした手。無ければ grip だけ使う
-    imageSide: 'right',             // 画像に写っているのが右手なら 'right'、左手なら 'left'
-    size: 0.75,                     // 画面の高さに対する手の画像の幅
-    anchor: { x: 0.5, y: 0.3 },     // 画像の中で「手のひら」にあたる位置（0〜1）。ここがフチをつかむ位置に来る
+  // 怨霊の後ろ姿（背中から頭まで）：背景が透明なPNG、正方形
+  ghost: {
+    poses: {
+      crawl: 'assets/ghost_crawl.png',   // 這う（右手が前）。これだけあれば動く
+      crawl2: 'assets/ghost_crawl2.png', // 這う（左手が前）。無ければ crawl を左右反転
+      stuck: 'assets/ghost_stuck.png',   // お札が頭に貼り付いて、もがく
+    },
+    size: 1.0,                 // 画面の高さに対する画像の高さ
+    anchor: { x: 0.5, y: 0.4 }, // 画像の中で「両肩の真ん中」にあたる位置（0〜1）
   },
+
+  // テレビ画面の横幅 ÷ 幽霊の肩幅（見た目）。start＝奥にいるとき、end＝這い出る直前
+  tvRatio: { start: 0.6, end: 3.0 },
 
   // お札：背景が透明なPNG
   ofuda: 'assets/ofuda.png',

@@ -51,6 +51,7 @@
   let buttonRect = null;
   let muteRect = null;
   let hairT = 0;             // 髪の揺れ用の時間（長押し中は速く進む）
+  let frameDt = 0;
   let crawlPhase = 0;        // 這う動きの位相（ゲージに連動）
   let glitchUntil = 0;
   let glitchSlices = [];
@@ -59,8 +60,6 @@
   // ===== 事前生成物（リサイズ時） =====
   let noiseFrames = [];
   let scanPattern = null;
-  let hair = [];
-  let lipHair = [];
 
   function rand(a, b) { return a + Math.random() * (b - a); }
   function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
@@ -82,7 +81,6 @@
 
     buildNoise();
     buildScanlines();
-    buildHair();
   }
 
   function buildNoise() {
@@ -110,38 +108,6 @@
     g.fillStyle = 'rgba(0,0,0,0.32)';
     g.fillRect(0, 0, 1, DPR);
     scanPattern = ctx.createPattern(c, 'repeat');
-  }
-
-  function buildHair() {
-    hair = [];
-    lipHair = [];
-    for (let i = 0; i < 46; i++) {
-      lipHair.push({ x: rand(0.18, 0.82), w: rand(0.8, 3), alpha: rand(0.5, 0.95), bend: rand(-30, 30), top: rand(-14, 6), phase: rand(0, 6) });
-    }
-    const HW = Math.min(W, H * 1.8), HX = (W - HW) / 2; // 髪はテレビの中央付近に
-    const n = 44;
-    for (let i = 0; i < n; i++) {
-      const sideStrand = Math.random() < 0.82;
-      let x;
-      if (sideStrand) {
-        const left = Math.random() < 0.5;
-        const t = Math.pow(Math.random(), 1.6) * 0.36;
-        x = HX + (left ? HW * (t * 0.55 - 0.04) : HW * (1.04 - t * 0.55));
-      } else {
-        x = HX + rand(HW * 0.25, HW * 0.75);
-      }
-      const edge = Math.min(x - HX, HW - (x - HX)) / (HW / 2); // 0=端, 1=中央
-      hair.push({
-        x,
-        len: sideStrand ? H * rand(0.35, 1.05) * (1 - edge * 0.6) : H * rand(0.04, 0.16),
-        w: rand(0.6, 3.2) * (sideStrand ? 1 : 0.6),
-        phase: rand(0, Math.PI * 2),
-        amp: rand(6, 22),
-        speed: rand(0.6, 1.4),
-        alpha: rand(0.55, 0.95),
-        curl: rand(-1, 1),
-      });
-    }
   }
 
   window.addEventListener('resize', resize);
@@ -308,6 +274,8 @@
       }
     }
     hairT += dt * (holding && !stuck ? 2.6 : 1);
+    frameDt = dt;
+    if (state === 'playing' && holding && !stuck) tunnelT += dt * 1.3;
 
     // ノイズの乱れ（ジジッ）
     if (now > glitchUntil && Math.random() < (holding ? 0.012 : 0.006) * (state === 'title' ? 1.5 : 1)) {
@@ -326,7 +294,8 @@
   const REF_W = 2048, REF_H = 1152;
   const CFG = window.TV_ONNEN_ASSETS || {};
   const CFG_MAN = Object.assign({ poses: {}, anchor: { x: 1045, y: 876 }, height: 450, clipY: 840, panicAt: 0.6, ofudaFrom: { x: 918, y: 484 }, ofudaFrom2: { x: 1086, y: 716 }, spellCenter: { x: 1046, y: 612 }, spellRadius: 240 }, CFG.exorcist || {});
-  const CFG_HANDS = Object.assign({ imageSide: 'right', size: 0.75, anchor: { x: 0.5, y: 0.3 } }, CFG.hands || {});
+  const TV_RATIO = Object.assign({ start: 0.6, end: 3.0 }, CFG.tvRatio || {});
+  const CFG_GHOST = Object.assign({ poses: {}, size: 1.0, anchor: { x: 0.5, y: 0.4 } }, CFG.ghost || {});
   const GLASS = Object.assign({ x0: 250, y0: 90, x1: 1798, y1: 1040 }, CFG.glass || {}, { r: 110 }); // ブラウン管のガラス部分
   const FOCUS = Object.assign({ x: 1040, y: 600 }, CFG.focus || {});                                    // 這い出すときに寄っていく点
   // コードで描く霊媒師の位置調整（画像の霊媒師を使うときは config.js の exorcist を使う）
@@ -355,8 +324,7 @@
   loadAsset('background', CFG.background);
   loadAsset('foreground', CFG.foreground);
   Object.keys(CFG_MAN.poses).forEach((k) => loadAsset('man_' + k, CFG_MAN.poses[k]));
-  loadAsset('handGrip', CFG_HANDS.grip);
-  loadAsset('handReach', CFG_HANDS.reach);
+  Object.keys(CFG_GHOST.poses).forEach((k) => loadAsset('ghost_' + k, CFG_GHOST.poses[k]));
   loadAsset('ofuda', CFG.ofuda);
 
   function lerp(a, b, t) { return a + (b - a) * t; }
@@ -785,16 +753,22 @@
     c.restore();
   }
 
-  // 表示倍率：這い出しゲージに応じて FOCUS へ寄っていく
+  // 表示倍率：這い出しゲージに応じて画面へ近づき、最後は FOCUS（霊媒師）へ寄る
   function computeView(g, bob) {
     // 最初はブラウン管のフチ（左右）まで画面に収める
     const s0 = Math.min(H / REF_H, W / REF_W); // 最初はテレビ全体が見える
     const ox0 = (W - REF_W * s0) / 2, oy0 = (H - REF_H * s0) / 2;
-    const z = 1 + 1.25 * Math.pow(g, 1.15);
-    const fx0 = ox0 + FOCUS.x * s0, fy0 = oy0 + FOCUS.y * s0;
-    const fx = lerp(fx0, W / 2, g), fy = lerp(fy0, H * 0.46, g) + bob;
+    // テレビの中の世界の奥から、画面（部屋）へ近づいていく
+    // テレビ画面の横幅 ÷ 幽霊の肩幅（見た目）。奥では小さく、這い出る直前で約3倍
+    const k = Math.pow(g, 1.4);
+    const ghostW = H * 0.41;
+    const glassW = (GLASS.x1 - GLASS.x0) * s0;
+    const ratio = lerp(TV_RATIO.start, TV_RATIO.end, k);
+    const z = ratio * ghostW / glassW;
+    const gcx = (GLASS.x0 + GLASS.x1) / 2, gcy = (GLASS.y0 + GLASS.y1) / 2;
+    const rx = lerp(gcx, FOCUS.x, k * 0.3), ry = lerp(gcy, FOCUS.y, k * 0.3);
     const s = s0 * z;
-    view = { s0, s, ox: fx - FOCUS.x * s, oy: fy - FOCUS.y * s };
+    view = { s0, s, ox: W / 2 - rx * s, oy: lerp(H * 0.33, H * 0.36, k) + bob - ry * s };
   }
   function toScreenY(refY) { return view.oy + refY * view.s; }
 
@@ -861,288 +835,202 @@
 
   let flick = 1;
 
-  // ===== 怨霊の手（一人称視点） =====
-  // 手の位置（画像でもコード描画でも共通）
-  function handPos(side, reach, scale, now) {
-    const s = H / 390 * scale;
-    const hx = W / 2 + side * H * (0.42 + reach * 0.05);
-    // 最初はブラウン管のフチをつかみ、這うほど畳の上へ
-    const edgeY = toScreenY(GLASS.y1);
-    const hy = Math.min(edgeY + 38 * s, H * 0.88) - reach * H * 0.13;
-    const tremble = Math.sin(now / 47 + side) * 0.8 + Math.sin(now / 13 + side * 2) * 0.4;
-    return { x: hx + tremble, y: hy, s };
+  // ===== 怨霊（背中から頭までを後ろから見る）とテレビの中の世界 =====
+  // 自分の位置（player: -1〜1）を画面上の「肩の中心」に変換する
+  function ghostScreen(x, y) { return [W / 2 + x * H * 0.6, H * 0.8 + y * H * 0.09]; }
+  // お札が狙う点（頭のあたり）
+  function ghostTarget(x, y) { const [gx, gy] = ghostScreen(x, y); return [gx, gy - H * 0.15]; }
+
+  // 髪の毛の束（大きさは描くときに掛ける）
+  const ghostStrands = [];
+  for (let i = 0; i < 70; i++) {
+    const a = rand(-1, 1);
+    ghostStrands.push({ x0: a * 34, y0: rand(-100, -60), x1: a * rand(60, 110), y1: rand(40, 200), w: rand(1, 4.5), phase: rand(0, 6), alpha: rand(0.6, 1) });
+  }
+  // テレビの中の世界を流れる光の粒（電子線のイメージ）
+  const beams = [];
+  for (let i = 0; i < 60; i++) beams.push({ a: rand(0, Math.PI * 2), d: rand(0, 1), sp: rand(0.25, 0.6), len: rand(0.02, 0.08) });
+  let tunnelT = 0; // 這った距離（奥行きの輪が流れる）
+
+  function glassScreenRect() {
+    return { x0: view.ox + GLASS.x0 * view.s, y0: view.oy + GLASS.y0 * view.s, x1: view.ox + GLASS.x1 * view.s, y1: view.oy + GLASS.y1 * view.s, r: GLASS.r * view.s };
   }
 
-  // 画像の手：右手（または左手）の画像を、反対側は左右反転して使う
-  function drawHandImage(side, reach, scale, now) {
-    const im = (reach > 0.5 && IMG.handReach) ? IMG.handReach : IMG.handGrip;
-    const { x, y } = handPos(side, reach, scale, now);
-    const w = H * CFG_HANDS.size * scale, h = w * im.naturalHeight / im.naturalWidth;
-    const imgSide = CFG_HANDS.imageSide === 'left' ? -1 : 1;
+  // テレビの中の世界：画面（部屋が映る窓）の外側を、ブラウン管の奥の暗い空間で塗る
+  function drawInnerWorld(now, dt) {
+    const g = glassScreenRect();
+    const cx = (g.x0 + g.x1) / 2, cy = (g.y0 + g.y1) / 2, gw = g.x1 - g.x0, gh = g.y1 - g.y0;
     ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(side * -0.08);
-    if (side !== imgSide) ctx.scale(-1, 1);
-    ctx.drawImage(im, -w * CFG_HANDS.anchor.x, -h * CFG_HANDS.anchor.y, w, h);
-    ctx.restore();
-  }
-
-  function drawArmAndHand(side, reach, scale, now) {
-    if (IMG.handGrip) { drawHandImage(side, reach, scale, now); return; }
-    const { x, y, s } = handPos(side, reach, scale, now);
-
-    // 腕（白い服の袖から伸びる）
-    const shX = W / 2 + side * H * 0.85, shY = H + 70 * s;
-    const wristX = x - side * 4 * s, wristY = y + 34 * s;
-    const ang = Math.atan2(wristY - shY, wristX - shX);
-    const nx = -Math.sin(ang), ny = Math.cos(ang);
-    const w0 = 58 * s, w1 = 19 * s;
-    const armGrad = ctx.createLinearGradient(shX + nx * w0, shY + ny * w0, shX - nx * w0, shY - ny * w0);
-    armGrad.addColorStop(0, '#4c545c');
-    armGrad.addColorStop(0.45, '#b9c2c9');
-    armGrad.addColorStop(0.6, '#c9d1d6');
-    armGrad.addColorStop(1, '#4c545c');
-    ctx.fillStyle = armGrad;
+    ctx.beginPath(); ctx.rect(0, 0, W, H); rrect(ctx, g.x0, g.y0, gw, gh, g.r);
+    ctx.clip('evenodd');
+    const bg = ctx.createRadialGradient(cx, cy, gw * 0.45, cx, cy, Math.max(W, H) * 1.1);
+    bg.addColorStop(0, '#1b2731'); bg.addColorStop(0.3, '#0a1117'); bg.addColorStop(1, '#020304');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    // 奥行きの輪（這うと手前に流れてくる）
+    const off = tunnelT % 1;
+    for (let i = 0; i < 8; i++) {
+      const k = Math.pow(1.55, i + 1 - off);
+      const a = clamp(0.16 - i * 0.015, 0, 1) * clamp((i + 1 - off) / 1.2, 0, 1);
+      ctx.strokeStyle = `rgba(120,170,200,${a})`;
+      ctx.lineWidth = 1 + i * 0.4;
+      ctx.beginPath(); rrect(ctx, cx - gw / 2 * k, cy - gh / 2 * k, gw * k, gh * k, g.r * k); ctx.stroke();
+    }
+    // 四隅から伸びる壁の稜線
+    ctx.strokeStyle = 'rgba(120,170,200,0.12)'; ctx.lineWidth = 1;
+    [[g.x0, g.y0], [g.x1, g.y0], [g.x1, g.y1], [g.x0, g.y1]].forEach(([x, y]) => {
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(cx + (x - cx) * 9, cy + (y - cy) * 9); ctx.stroke();
+    });
+    // 床に映る画面の光
+    const fl = ctx.createLinearGradient(0, g.y1, 0, H);
+    fl.addColorStop(0, 'rgba(150,190,220,0.16)'); fl.addColorStop(1, 'rgba(150,190,220,0)');
+    ctx.fillStyle = fl;
     ctx.beginPath();
-    ctx.moveTo(shX + nx * w0, shY + ny * w0);
-    ctx.lineTo(wristX + nx * w1, wristY + ny * w1);
-    ctx.lineTo(wristX - nx * w1, wristY - ny * w1);
-    ctx.lineTo(shX - nx * w0, shY - ny * w0);
-    ctx.closePath();
-    ctx.fill();
-    // 血管・筋
-    ctx.strokeStyle = 'rgba(70,90,110,0.25)';
-    ctx.lineWidth = 1.2 * s;
-    ctx.beginPath();
-    ctx.moveTo(shX * 0.4 + wristX * 0.6 + nx * 4 * s, shY * 0.4 + wristY * 0.6 + ny * 4 * s);
-    ctx.quadraticCurveTo(shX * 0.2 + wristX * 0.8 - nx * 3 * s, shY * 0.2 + wristY * 0.8, wristX + nx * 2 * s, wristY + ny * 2 * s);
-    ctx.stroke();
-
-    // 袖（汚れた白い服）
-    const t = 0.36;
-    const cx = shX + (wristX - shX) * t, cy = shY + (wristY - shY) * t;
-    const sw = (w0 + (w1 - w0) * t) * 1.35;
-    const sleeveGrad = ctx.createLinearGradient(cx + nx * sw, cy + ny * sw, cx - nx * sw, cy - ny * sw);
-    sleeveGrad.addColorStop(0, '#5d6266');
-    sleeveGrad.addColorStop(0.5, '#c8cbc9');
-    sleeveGrad.addColorStop(1, '#5d6266');
-    ctx.fillStyle = sleeveGrad;
-    ctx.beginPath();
-    ctx.moveTo(shX + nx * w0 * 1.6, shY + ny * w0 * 1.6);
-    // ギザギザに破れた袖口
-    const steps = 7;
-    for (let i = 0; i <= steps; i++) {
-      const k = i / steps;
-      const px = cx + nx * sw * (1 - 2 * k), py = cy + ny * sw * (1 - 2 * k);
-      const jag = (i % 2 ? 9 : -4) * s;
-      ctx.lineTo(px + Math.cos(ang) * jag, py + Math.sin(ang) * jag);
-    }
-    ctx.lineTo(shX - nx * w0 * 1.6, shY - ny * w0 * 1.6);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(60,55,45,0.35)';
-    ctx.lineWidth = 2 * s;
-    for (let i = 1; i < 4; i++) {
-      const k = i / 4;
-      ctx.beginPath();
-      ctx.moveTo(shX + (cx - shX) * 0.2 + nx * sw * (1 - 2 * k), shY + (cy - shY) * 0.2 + ny * sw * (1 - 2 * k));
-      ctx.lineTo(cx + nx * sw * (1 - 2 * k) * 0.9, cy + ny * sw * (1 - 2 * k) * 0.9);
-      ctx.stroke();
-    }
-
-    // 手（手の甲側から見ている）
-    const grip = 1 - reach; // 床をつかむほど指が曲がって短く見える
-    const inner = -side;    // 親指は画面中央側
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(side * -0.16);
-    ctx.lineJoin = 'round';
-
-    // 手の甲
-    const palmG = ctx.createRadialGradient(inner * 4 * s, -6 * s, 2 * s, 0, 4 * s, 36 * s);
-    palmG.addColorStop(0, '#d2d4d0');
-    palmG.addColorStop(0.65, '#a3a8a5');
-    palmG.addColorStop(1, '#5b625f');
-    ctx.fillStyle = palmG;
-    ctx.beginPath();
-    ctx.moveTo(-15 * s, 34 * s);
-    ctx.bezierCurveTo(-22 * s, 18 * s, -26 * s, 2 * s, -23 * s, -15 * s);
-    ctx.quadraticCurveTo(-12 * s, -22 * s, 0, -21 * s);
-    ctx.quadraticCurveTo(14 * s, -22 * s, 24 * s, -16 * s);
-    ctx.bezierCurveTo(27 * s, 2 * s, 23 * s, 18 * s, 15 * s, 34 * s);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(35,40,46,0.7)';
-    ctx.lineWidth = 1.2 * s;
-    ctx.stroke();
-    // 浮き出た腱と骨
-    ctx.strokeStyle = 'rgba(70,82,95,0.4)';
-    ctx.lineWidth = 1.6 * s;
-    const fbx = [-16, -5.5, 5.5, 16];
-    for (let i = 0; i < 4; i++) {
-      ctx.beginPath();
-      ctx.moveTo(fbx[i] * 0.35 * s, 30 * s);
-      ctx.quadraticCurveTo(fbx[i] * 0.8 * s, 6 * s, fbx[i] * s, -17 * s);
-      ctx.stroke();
-    }
-
-    // 指を「先細りの節のある形」として塗る
-    const limb = (bx, by, ang, segs, widths, bend) => {
-      const pts = [[bx, by]];
-      let a = ang;
-      for (let k = 0; k < segs.length; k++) {
-        a += bend[k];
-        const [px, py] = pts[pts.length - 1];
-        pts.push([px + Math.cos(a) * segs[k], py + Math.sin(a) * segs[k]]);
-      }
-      const L = [], R = [];
-      for (let k = 0; k < pts.length; k++) {
-        const p0 = pts[Math.max(0, k - 1)], p1 = pts[Math.min(pts.length - 1, k + 1)];
-        const da = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]);
-        const nx2 = -Math.sin(da), ny2 = Math.cos(da);
-        const w = widths[k] / 2;
-        L.push([pts[k][0] + nx2 * w, pts[k][1] + ny2 * w]);
-        R.push([pts[k][0] - nx2 * w, pts[k][1] - ny2 * w]);
-      }
-      const tip = pts[pts.length - 1];
-      const ta = Math.atan2(tip[1] - pts[pts.length - 2][1], tip[0] - pts[pts.length - 2][0]);
-      ctx.beginPath();
-      ctx.moveTo(L[0][0], L[0][1]);
-      for (let k = 1; k < L.length; k++) ctx.lineTo(L[k][0], L[k][1]);
-      ctx.arc(tip[0], tip[1], widths[widths.length - 1] / 2, ta + Math.PI / 2, ta - Math.PI / 2, true);
-      for (let k = R.length - 1; k >= 0; k--) ctx.lineTo(R[k][0], R[k][1]);
-      ctx.closePath();
-      const fg = ctx.createLinearGradient(L[0][0], L[0][1], R[0][0], R[0][1]);
-      fg.addColorStop(0, '#cfd2ce');
-      fg.addColorStop(0.55, '#a6aba8');
-      fg.addColorStop(1, '#6a716e');
-      ctx.fillStyle = fg;
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(30,35,40,0.75)';
-      ctx.lineWidth = 1.1 * s;
-      ctx.stroke();
-      // 濡れた光
-      ctx.fillStyle = 'rgba(240,248,255,0.55)';
-      ctx.beginPath(); ctx.ellipse(pts[1][0] - 1.5 * s, pts[1][1] + 3 * s, 1.3 * s, 2.4 * s, 0, 0, Math.PI * 2); ctx.fill();
-      // 関節のしわ
-      ctx.strokeStyle = 'rgba(50,58,66,0.55)';
-      ctx.lineWidth = 0.9 * s;
-      for (let k = 1; k < pts.length - 1; k++) {
-        ctx.beginPath();
-        ctx.moveTo(L[k][0] * 0.7 + pts[k][0] * 0.3, L[k][1] * 0.7 + pts[k][1] * 0.3);
-        ctx.lineTo(R[k][0] * 0.7 + pts[k][0] * 0.3, R[k][1] * 0.7 + pts[k][1] * 0.3);
-        ctx.stroke();
-      }
-      // 長く黒ずんだ爪
-      const nl = 9 * s, nw = widths[widths.length - 1] * 0.42;
-      const bx2 = tip[0] - Math.cos(ta) * 3 * s, by2 = tip[1] - Math.sin(ta) * 3 * s;
-      ctx.fillStyle = '#1e2226';
-      ctx.beginPath();
-      ctx.moveTo(bx2 - Math.sin(ta) * nw, by2 + Math.cos(ta) * nw);
-      ctx.quadraticCurveTo(tip[0] + Math.cos(ta) * nl * 0.6 - Math.sin(ta) * nw, tip[1] + Math.sin(ta) * nl * 0.6 + Math.cos(ta) * nw,
-        tip[0] + Math.cos(ta) * nl, tip[1] + Math.sin(ta) * nl);
-      ctx.quadraticCurveTo(tip[0] + Math.cos(ta) * nl * 0.6 + Math.sin(ta) * nw, tip[1] + Math.sin(ta) * nl * 0.6 - Math.cos(ta) * nw,
-        bx2 + Math.sin(ta) * nw, by2 - Math.cos(ta) * nw);
-      ctx.closePath();
-      ctx.fill();
-    };
-
-    // 4本の指（左右反転して外側から順に）
-    const lens = [30, 40, 43, 37];   // 小指→人差し指（外側→内側）
-    const jit = [0.07, -0.02, 0.03, -0.06];
-    for (let j = 0; j < 4; j++) {
-      const bx = (-16.5 + j * 11) * s * inner;
-      const by = (-17 + (j === 0 ? 4 : j === 3 ? 1 : 0)) * s;
-      const a = -Math.PI / 2 + inner * (j - 1.6) * 0.2 + jit[j] + side * 0.05;
-      const L = lens[j] * s;
-      const segs = [L * 0.46, L * 0.32 * (1 - grip * 0.4), L * 0.24 * (1 - grip * 0.65)];
-      const bend = [0, inner * 0.06 * grip, -inner * 0.08 * grip];
-      limb(bx, by, a, segs, [10.5 * s, 8.6 * s, 7.2 * s, 5.6 * s], bend);
-    }
-    // 親指（内側から斜め上へ）
-    limb(inner * 19 * s, 12 * s, -Math.PI / 2 + inner * 0.95,
-      [15 * s, 13 * s, 10 * s * (1 - grip * 0.3)], [13 * s, 10.5 * s, 8.5 * s, 6.5 * s], [0, -inner * 0.25, -inner * 0.15]);
-
-    // 骨ばった拳のハイライト
-    ctx.fillStyle = 'rgba(220,228,232,0.35)';
-    for (let i = 0; i < 4; i++) {
-      ctx.beginPath();
-      ctx.ellipse(fbx[i] * s, -16 * s, 3.5 * s, 2.2 * s, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  function drawHands(now) {
-    const g = gauge / 100;
-    const scale = 0.95 + g * 0.35;
-    const rL = (1 - Math.cos(crawlPhase)) / 2 * 0.85;
-    const rR = (1 - Math.cos(crawlPhase + Math.PI)) / 2 * 0.85 + (state === 'title' ? 0.15 : 0);
-    // 奥にある手から描く
-    if (rL < rR) { drawArmAndHand(-1, rL, scale, now); drawArmAndHand(1, rR, scale, now); }
-    else { drawArmAndHand(1, rR, scale, now); drawArmAndHand(-1, rL, scale, now); }
-  }
-
-  // ===== 垂れ下がる黒髪 =====
-  function drawHair(amount) {
-    // 頭頂部の髪の塊
-    const top = ctx.createLinearGradient(0, 0, 0, H * 0.14);
-    top.addColorStop(0, 'rgba(0,0,0,0.97)');
-    top.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = top;
-    ctx.fillRect(0, 0, W, H * 0.14);
-    const sideW = W * 0.22;
-    let sg = ctx.createLinearGradient(0, 0, sideW, 0);
-    sg.addColorStop(0, 'rgba(0,0,0,0.9)'); sg.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = sg; ctx.fillRect(0, 0, sideW, H);
-    sg = ctx.createLinearGradient(W, 0, W - sideW, 0);
-    sg.addColorStop(0, 'rgba(0,0,0,0.9)'); sg.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = sg; ctx.fillRect(W - sideW, 0, sideW, H);
-
+    ctx.moveTo(g.x0, g.y1); ctx.lineTo(g.x1, g.y1);
+    ctx.lineTo(cx + (g.x1 - cx) * 4, H + 10); ctx.lineTo(cx + (g.x0 - cx) * 4, H + 10);
+    ctx.closePath(); ctx.fill();
+    // 光の粒：後ろから画面へ吸い込まれていく
+    const R = Math.hypot(W, H) * 0.7;
     ctx.lineCap = 'round';
-    for (const h of hair) {
-      const len = h.len * amount;
-      const t = hairT * h.speed;
-      const s1 = Math.sin(t * 1.3 + h.phase) * h.amp * 0.3 + h.curl * 8;
-      const s2 = Math.sin(t * 1.1 + h.phase + 1) * h.amp * 0.7 + h.curl * 14;
-      const s3 = Math.sin(t * 0.9 + h.phase + 2) * h.amp + h.curl * 20;
-      ctx.strokeStyle = `rgba(3,3,5,${h.alpha})`;
-      ctx.lineWidth = h.w;
-      ctx.beginPath();
-      ctx.moveTo(h.x, -10);
-      ctx.bezierCurveTo(h.x + s1, len * 0.33, h.x + s2, len * 0.66, h.x + s3, len);
-      ctx.stroke();
-      // 細い光沢
-      if (h.w > 2.2) {
-        ctx.strokeStyle = 'rgba(120,140,170,0.07)';
-        ctx.lineWidth = 0.7;
-        ctx.stroke();
-      }
+    for (const b of beams) {
+      b.d += dt * b.sp * (holding && !stuck ? 1.8 : 0.5);
+      if (b.d > 1) { b.d -= 1; b.a = rand(0, Math.PI * 2); }
+      const r1 = lerp(R, gw * 0.4, b.d), r0 = r1 + R * b.len;
+      const ca = Math.cos(b.a), sa = Math.sin(b.a);
+      ctx.strokeStyle = `rgba(170,210,240,${0.25 * Math.sin(b.d * Math.PI)})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(cx + ca * r0, cy + sa * r0 * 0.7); ctx.lineTo(cx + ca * r1, cy + sa * r1 * 0.7); ctx.stroke();
     }
     ctx.lineCap = 'butt';
+    ctx.restore();
+    // 画面の光のにじみ
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const hl = ctx.createRadialGradient(cx, cy, Math.min(gw, gh) * 0.4, cx, cy, Math.max(gw, gh) * 0.95);
+    hl.addColorStop(0, 'rgba(120,160,190,0.10)'); hl.addColorStop(1, 'rgba(120,160,190,0)');
+    ctx.fillStyle = hl; ctx.fillRect(0, 0, W, H);
+    ctx.restore();
   }
 
-  // フチに垂れかかる濡れた黒髪
-  function drawLipHair() {
-    const edgeY = toScreenY(GLASS.y1);
-    if (edgeY > H + 10) return;
+  // ---- 怨霊（コードで描く仮の姿）：背中・頭・前に伸ばす腕 ----
+  function drawGhostProcedural(x, y, s, rL, rR, now, shake) {
+    ctx.save();
+    ctx.translate(x + (Math.random() - 0.5) * 10 * shake, y);
+    // 腕（肩から前へ伸び、床をつかむ）
+    [[-1, rL], [1, rR]].forEach(([side, r]) => {
+      const sh = [side * 80 * s, -10 * s];
+      const el = [side * 138 * s, -(30 + 10 * r) * s];
+      const hd = [side * (112 - 8 * r) * s, -(78 + 40 * r) * s];
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#8c9294'; ctx.lineWidth = 44 * s;   // 袖
+      ctx.beginPath(); ctx.moveTo(sh[0], sh[1]); ctx.lineTo(el[0], el[1]); ctx.stroke();
+      ctx.strokeStyle = '#b8bdbe'; ctx.lineWidth = 36 * s;
+      ctx.beginPath(); ctx.moveTo(sh[0], sh[1]); ctx.lineTo(el[0], el[1]); ctx.stroke();
+      ctx.strokeStyle = '#7d8584'; ctx.lineWidth = 20 * s;    // 前腕
+      ctx.beginPath(); ctx.moveTo(el[0], el[1]); ctx.lineTo(hd[0], hd[1]); ctx.stroke();
+      ctx.strokeStyle = '#a9b0ae'; ctx.lineWidth = 15 * s;
+      ctx.beginPath(); ctx.moveTo(el[0], el[1]); ctx.lineTo(hd[0], hd[1]); ctx.stroke();
+      // 床につく影
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.beginPath(); ctx.ellipse(hd[0], hd[1] + 6 * s, 24 * s, 8 * s, 0, 0, Math.PI * 2); ctx.fill();
+      // 手のひらを床に伏せ、指を前へ開いて爪を立てる（上から見るので短く見える）
+      ctx.fillStyle = '#a9b0ae';
+      ctx.beginPath(); ctx.ellipse(hd[0], hd[1], 17 * s, 9 * s, side * 0.2, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#9aa19f'; ctx.lineWidth = 5 * s;
+      for (let i = 0; i < 5; i++) {
+        const thumb = i === (side < 0 ? 4 : 0);
+        const a = -Math.PI / 2 + (i - 2) * 0.42 + (thumb ? side * 0.5 : 0);
+        const L = (thumb ? 8 : 12 + (i === 2 ? 4 : 0)) * s * (0.8 + r * 0.3);
+        const bx = hd[0] + Math.cos(a) * 13 * s, by = hd[1] + Math.sin(a) * 6 * s;
+        const ex = bx + Math.cos(a) * L, ey = by + Math.sin(a) * L * 0.75;
+        ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.fillStyle = '#1e2224';
+        ctx.beginPath(); ctx.arc(ex, ey, 2.2 * s, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.lineCap = 'butt';
+    });
+    // 背中（汚れた白い服）
+    const bg = ctx.createLinearGradient(-110 * s, 0, 110 * s, 0);
+    bg.addColorStop(0, '#4f5658'); bg.addColorStop(0.3, '#9aa0a1'); bg.addColorStop(0.5, '#b4b9b9'); bg.addColorStop(0.7, '#9aa0a1'); bg.addColorStop(1, '#4f5658');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.moveTo(-88 * s, -8 * s);
+    ctx.quadraticCurveTo(-40 * s, -38 * s, 0, -40 * s);
+    ctx.quadraticCurveTo(40 * s, -38 * s, 88 * s, -8 * s);
+    ctx.lineTo(118 * s, 260 * s); ctx.lineTo(-118 * s, 260 * s);
+    ctx.closePath(); ctx.fill();
+    // 画面の光が肩の上を縁取る
+    ctx.strokeStyle = 'rgba(190,215,235,0.35)'; ctx.lineWidth = 3 * s;
+    ctx.beginPath(); ctx.moveTo(-86 * s, -9 * s); ctx.quadraticCurveTo(-40 * s, -38 * s, 0, -40 * s); ctx.quadraticCurveTo(40 * s, -38 * s, 86 * s, -9 * s); ctx.stroke();
+    // 服のしわと汚れ
+    ctx.strokeStyle = 'rgba(40,40,36,0.35)'; ctx.lineWidth = 2 * s;
+    [[-60, 10, -75, 200], [55, 15, 70, 210], [-15, 30, -25, 220]].forEach(([a, b, c2, d]) => {
+      ctx.beginPath(); ctx.moveTo(a * s, b * s); ctx.quadraticCurveTo((a + c2) / 2 * s + 10 * s, (b + d) / 2 * s, c2 * s, d * s); ctx.stroke();
+    });
+    // 頭（後ろから見ると黒髪だけ）
+    ctx.fillStyle = '#050506';
+    ctx.beginPath(); ctx.ellipse(0, -78 * s, 40 * s, 46 * s, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-38 * s, -80 * s);
+    ctx.quadraticCurveTo(-70 * s, 20 * s, -95 * s, 150 * s);
+    ctx.lineTo(95 * s, 150 * s);
+    ctx.quadraticCurveTo(70 * s, 20 * s, 38 * s, -80 * s);
+    ctx.closePath(); ctx.fill();
+    // 濡れて束になった髪の毛
     ctx.lineCap = 'round';
-    for (const h of lipHair) {
-      const x = W / 2 + (h.x - 0.5) * H * 1.7, top = edgeY + h.top;
-      const sw = Math.sin(hairT * 0.7 + h.phase) * 4;
+    for (const h of ghostStrands) {
+      const sw = Math.sin(hairT * 1.2 + h.phase) * 6;
       ctx.strokeStyle = `rgba(4,4,6,${h.alpha})`;
-      ctx.lineWidth = h.w;
+      ctx.lineWidth = h.w * s;
       ctx.beginPath();
-      ctx.moveTo(x + h.bend, H + 20);
-      ctx.bezierCurveTo(x + h.bend * 0.6, lerp(H, top, 0.4), x + sw, lerp(H, top, 0.8), x + sw * 0.5, top);
+      ctx.moveTo(h.x0 * s, h.y0 * s);
+      ctx.quadraticCurveTo((h.x0 + h.x1) / 2 * s + sw * s, (h.y0 + h.y1) / 2 * s, (h.x1 + sw) * s, h.y1 * s);
       ctx.stroke();
-      if (h.w > 2) {
-        ctx.strokeStyle = 'rgba(170,190,210,0.12)';
-        ctx.lineWidth = 0.8;
-        ctx.stroke();
+      if (h.w > 3) {
+        ctx.strokeStyle = 'rgba(160,190,215,0.16)'; ctx.lineWidth = 0.8 * s; ctx.stroke();
       }
     }
+    // 頭頂の濡れた光
+    ctx.strokeStyle = 'rgba(170,200,225,0.25)'; ctx.lineWidth = 2 * s;
+    ctx.beginPath(); ctx.ellipse(-6 * s, -88 * s, 26 * s, 30 * s, -0.3, Math.PI * 1.1, Math.PI * 1.55); ctx.stroke();
     ctx.lineCap = 'butt';
+    ctx.restore();
+  }
+
+  // ---- 怨霊（画像）：crawl と crawl2 を交互に。crawl2 が無ければ crawl を左右反転して使う ----
+  function drawGhostImage(x, y, now, shake) {
+    let im = IMG.ghost_crawl, flip = false;
+    if (stuck && IMG.ghost_stuck) im = IMG.ghost_stuck;
+    else if (Math.sin(crawlPhase) < 0) { if (IMG.ghost_crawl2) im = IMG.ghost_crawl2; else flip = true; }
+    const h = H * CFG_GHOST.size, w = h * im.naturalWidth / im.naturalHeight;
+    ctx.save();
+    ctx.translate(x + (Math.random() - 0.5) * 10 * shake, y);
+    if (flip) ctx.scale(-1, 1);
+    ctx.drawImage(im, -w * CFG_GHOST.anchor.x, -h * CFG_GHOST.anchor.y, w, h);
+    ctx.restore();
+  }
+
+  function drawGhost(now) {
+    const [x, y0] = ghostScreen(pv.x, pv.y);
+    const crawling = holding && !stuck;
+    const y = y0 - Math.abs(Math.sin(crawlPhase)) * H * 0.012;
+    const shake = stuck ? 0.3 + stuck.shake : 0;
+    if (IMG.ghost_crawl) drawGhostImage(x, y, now, shake);
+    else {
+      const rL = (1 - Math.cos(crawlPhase)) / 2, rR = (1 - Math.cos(crawlPhase + Math.PI)) / 2;
+      drawGhostProcedural(x, y, H / 390, rL, rR, now, shake);
+    }
+    // 貼り付かれている間：封印の赤い輪
+    if (stuck) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 3; i++) {
+        const k = (now / 900 + i / 3) % 1;
+        ctx.strokeStyle = `rgba(255,70,40,${0.5 * (1 - k)})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.ellipse(x, y - H * 0.1, H * (0.16 + k * 0.12), H * (0.05 + k * 0.04), 0, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.restore();
+    }
   }
 
   // 一度縮小してから引き伸ばし、アナログ放送のような荒い画質にする
@@ -1315,7 +1203,6 @@
     ctx.font = `12px ${MINCHO}`;
     ctx.textBaseline = 'top';
     ctx.fillText(`第${'一二三四五六'[phaseIndex()]}段 ${PHASES[phaseIndex()].name}`, W / 2, H * 0.045 + Math.min(W, H) * 0.1 + 6);
-    drawPositionMap(now);
     if (stuck) { drawStuckUI(now); return; }
     ctx.textBaseline = 'bottom';
     ctx.font = `14px ${MINCHO}`;
@@ -1651,10 +1538,8 @@
     ctx.restore();
   }
 
-  function cellScreen(cx, cy) {
-    return [W / 2 + (cx - pv.x) * H * 0.72, H * 0.47 + (cy - pv.y) * H * 0.22];
-  }
-  function sizeAt(t) { return H * lerp(0.03, 0.62, Math.pow(Math.min(t, 1.3), 3)); }
+  function cellScreen(cx, cy) { return ghostTarget(cx, cy); }
+  function sizeAt(t) { return H * (t <= 1 ? lerp(0.025, 0.22, Math.pow(t, 2.2)) : 0.22 + (t - 1) * 1.2); }
   function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
 
   // 術の円（霊媒師のまわりに浮かぶ紫の陣）
@@ -1685,7 +1570,9 @@
     const [fx, fy] = cellScreen(o.cx, o.cy);
     if (t > 1) {
       // 外れたお札は画面の外へ飛び去る
-      return { x: fx + (fx - W / 2) * (t - 1) * 4, y: fy + (fy - H * 0.47) * (t - 1) * 4 + (t - 1) * H * 0.3, h: sizeAt(t), show: true };
+      const [gx, gy] = ghostTarget(pv.x, pv.y);
+      const dx = fx - gx || 1, dy = fy - gy;
+      return { x: fx + dx * (t - 1) * 5, y: fy + dy * (t - 1) * 5 + (t - 1) * H * 0.4, h: sizeAt(t), show: true };
     }
     if (o.kind === 'tele' && o.turned) {
       if (t < 0.62) return { show: false };
@@ -1705,7 +1592,9 @@
     return { x, y, h: sizeAt(t), show: true };
   }
 
-  function drawOfudas(now) {
+  function drawOfudas(now, layer) {
+    const front = layer === 'front';
+    if (!front) {
     // 予兆：振りかぶり中は手元が光る／術の詠唱中は陣が浮かぶ
     if (windupUntil) {
       const k = clamp((now - windupStart) / (windupUntil - windupStart), 0, 1);
@@ -1722,8 +1611,11 @@
     } else if (now < spellUntil) {
       drawSpellCircle(now, (spellUntil - now) / 300);
     }
+    }
 
-    const list = ofudas.map((o) => ({ o, t: (now - o.t0) / o.flight })).filter((e) => e.t > 0).sort((a, b) => a.t - b.t);
+    // 奥側（幽霊に届く前）と手前側（外れて脇を抜けていく）で描き分ける
+    const list = ofudas.map((o) => ({ o, t: (now - o.t0) / o.flight }))
+      .filter((e) => e.t > 0 && (front ? e.t > 1 : e.t <= 1)).sort((a, b) => a.t - b.t);
     for (const { o, t } of list) {
       // 瞬間移動の出現位置に、紫のゆらぎ（予兆）
       if (o.kind === 'tele' && o.turned && t < 0.62) {
@@ -1747,35 +1639,38 @@
       drawOfudaShape(p.x, p.y, p.h, rot);
     }
 
+    if (!front) return;
+    const [hx, hy] = ghostTarget(pv.x, pv.y);
+    const SH = H * 0.24;
     // 振り払ったお札が燃えながら散る
     const ft = (now - freedAt) / 450;
     if (ft >= 0 && ft < 1) {
-      drawOfudaShape(W / 2, H * 0.47 - ft * H * 0.1, H * 0.62 * (1 + ft * 0.5), freedRot + ft * 0.6, 1 - ft, 1);
+      drawOfudaShape(hx, hy - ft * H * 0.15, SH * (1 + ft * 0.8), freedRot + ft * 0.6, 1 - ft, 1);
     }
 
-    // 貼り付いたお札
+    // 頭に貼り付いたお札
     if (stuck) {
-      const sx = (Math.random() - 0.5) * 16 * stuck.shake, sy = (Math.random() - 0.5) * 10 * stuck.shake;
+      const sx = (Math.random() - 0.5) * 12 * stuck.shake, sy = (Math.random() - 0.5) * 8 * stuck.shake;
       const pulse = 0.5 + Math.sin(now / 120) * 0.15;
-      ctx.fillStyle = `rgba(120,10,10,${0.25 * pulse})`;
+      ctx.fillStyle = `rgba(120,10,10,${0.12 * pulse})`;
       ctx.fillRect(0, 0, W, H);
       ctx.save();
       ctx.shadowColor = 'rgba(255,60,30,0.8)';
-      ctx.shadowBlur = 30;
-      drawOfudaShape(W / 2 + sx, H * 0.47 + sy, H * 0.62, stuck.rot + stuck.shake * 0.04);
+      ctx.shadowBlur = 24;
+      drawOfudaShape(hx + sx, hy + sy, SH, stuck.rot + stuck.shake * 0.04);
       ctx.restore();
       // 連打するほど破れ目が増える
       const tears = Math.floor((stuck.taps / stuck.need) * 6);
       ctx.save();
-      ctx.translate(W / 2 + sx, H * 0.47 + sy);
+      ctx.translate(hx + sx, hy + sy);
       ctx.rotate(stuck.rot);
       ctx.strokeStyle = 'rgba(20,10,5,0.85)';
       ctx.lineWidth = 2;
       for (let i = 0; i < tears; i++) {
-        const yy = -H * 0.25 + i * H * 0.09;
+        const yy = -SH * 0.4 + i * SH * 0.15;
         ctx.beginPath();
-        ctx.moveTo(-H * 0.1, yy);
-        ctx.lineTo(-H * 0.03, yy + 8); ctx.lineTo(H * 0.02, yy - 6); ctx.lineTo(H * 0.1, yy + 4);
+        ctx.moveTo(-SH * 0.16, yy);
+        ctx.lineTo(-SH * 0.05, yy + 4); ctx.lineTo(SH * 0.03, yy - 3); ctx.lineTo(SH * 0.16, yy + 2);
         ctx.stroke();
       }
       ctx.restore();
@@ -1891,11 +1786,11 @@
     ctx.strokeStyle = '#a5f'; ctx.beginPath(); ctx.ellipse(CFG_MAN.spellCenter.x, CFG_MAN.spellCenter.y, CFG_MAN.spellRadius, CFG_MAN.spellRadius * 0.8, 0, 0, Math.PI * 2); ctx.stroke();
     dot(CFG_MAN.spellCenter, '#a5f', 'spellCenter');
     ctx.restore();
-    // 手の基準点（画面座標）
-    [-1, 1].forEach((side) => {
-      const p = handPos(side, 0, 1, performance.now());
-      ctx.fillStyle = '#0ff'; ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.fill();
-    });
+    // 幽霊の基準点（肩・頭）
+    {
+      const [gx, gy] = ghostScreen(pv.x, pv.y), [tx, ty] = ghostTarget(pv.x, pv.y);
+      ctx.fillStyle = '#0ff'; ctx.beginPath(); ctx.arc(gx, gy, 5, 0, Math.PI * 2); ctx.arc(tx, ty, 5, 0, Math.PI * 2); ctx.fill();
+    }
     // 素材の読み込み状況
     ctx.font = `11px ${MONO}`;
     ctx.textAlign = 'left';
@@ -1932,28 +1827,26 @@
     flick = 0.94 + Math.sin(now / 83) * 0.02 + (Math.random() - 0.5) * 0.05;
     const bob = state === 'playing' ? Math.sin(crawlPhase * 2) * H * 0.006 : 0;
     computeView(state === 'title' ? 0 : g, bob);
-    // 自分の位置（3×3）に合わせて部屋の見え方をずらす
-    view.ox -= pv.x * H * 0.35;
-    view.oy -= pv.y * H * 0.07;
+    // 自分が動くと、少しだけ視点もついていく
+    view.ox -= pv.x * H * 0.08;
+    view.oy -= pv.y * H * 0.02;
 
-    ctx.fillStyle = '#111416'; // 背景の下に余白が出たらテレビ本体の色で埋める
+    ctx.fillStyle = '#020304';
     ctx.fillRect(0, 0, W, H);
 
     const intensity = state === 'playing' ? clamp((g - 0.3) / 0.6, 0, 1) : 0;
     drawScene(now, state !== 'clear', intensity);
 
+    drawInnerWorld(now, frameDt);
     if (state === 'title') {
-      drawHands(now);
-      drawLipHair();
-      drawHair(0.5);
+      drawGhost(now);
       roughen();
       drawCRT(now, 0.36);
       drawTitleUI(now);
     } else if (state === 'playing') {
-      drawHands(now);
-      drawLipHair();
-      drawHair(0.8 - g * 0.2);
-      drawOfudas(now);
+      drawOfudas(now, 'behind');
+      drawGhost(now);
+      drawOfudas(now, 'front');
       roughen();
       drawCRT(now, holding ? 0.3 : 0.22);
       drawPlayUI(now);

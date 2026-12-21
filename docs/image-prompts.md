@@ -4,9 +4,9 @@
 
 ## 生成のコツ
 
-- **生成の順番：** 背景 → 霊媒師・待機 → ほかの霊媒師ポーズ → 手 → お札。
-- **霊媒師の2枚目以降：** 待機ポーズの画像を添付して「同じ人物・同じ服」で作ると別人になりにくいです。手の2枚目も同じです。
-- **透明背景：** 霊媒師・手・お札は背景を透明にしたPNGで作ります。透明で出せないAIなら、緑一色（#00FF00）の背景で出せば切り抜けます。
+- **生成の順番：** 背景 → 霊媒師・待機 → ほかの霊媒師ポーズ → 怨霊の後ろ姿 → お札。
+- **霊媒師の2枚目以降：** 待機ポーズの画像を添付して「同じ人物・同じ服」で作ると別人になりにくいです。怨霊の2枚目以降も同じです。
+- **透明背景：** 霊媒師・怨霊・お札は背景を透明にしたPNGで作ります。透明で出せないAIなら、緑一色（#00FF00）の背景で出せば切り抜けます。
 - **光と色：** 霊媒師は背景画像も添付すると、光の当たり方と色味がそろいます。
 
 | # | ファイル名 | 内容 | 比率 | 必須 |
@@ -16,8 +16,9 @@
 | 3 | exorcist_throw.png | 霊媒師・投げる | 縦長 | ○ |
 | 4 | exorcist_panic.png | 霊媒師・焦る（ゲージ後半） | 縦長 | △ |
 | 5 | exorcist_spell.png | 霊媒師・術（第5・6段の予兆） | 縦長 | △ |
-| 6 | hand_grip.png | 怨霊の手・つかむ（右手） | 1:2 | ◎ |
-| 7 | hand_reach.png | 怨霊の手・前に伸ばす（右手） | 1:2 | △ |
+| 6 | ghost_crawl.png | 怨霊の後ろ姿・這う（右手が前） | 1:1 | ◎ |
+| 7 | ghost_crawl2.png | 怨霊の後ろ姿・這う（左手が前） | 1:1 | △ |
+| 7b | ghost_stuck.png | 怨霊の後ろ姿・お札が貼り付いてもがく | 1:1 | △ |
 | 8 | ofuda.png | お札 | 細長い縦 | ○ |
 | 9 | foreground.png | 手前のテーブルだけ | 16:9 | △ |
 
@@ -55,16 +56,22 @@ The same man as in the attached image, with the same face, hair, clothes, prayer
 The same man as in the attached image, with the same face, hair, clothes, prayer beads and rope. He is performing a mystic ritual: both hands together in front of his chest forming a hand seal, several paper ofuda talismans floating in the air around him, eyes half-closed in intense concentration, a faint purple glow on his face and clothes. Show from head to knees, same camera angle and lighting. Photorealistic. Isolated on a transparent background (or plain solid #00FF00 green). No text.
 ```
 
-## 6. 怨霊の手・つかむ → hand_grip.png
+## 6. 怨霊・這う → ghost_crawl.png
 
 ```
-First-person view looking down at my own RIGHT hand and forearm: the hand of a female ghost, seen from above and behind so the back of the hand is visible. Fingers curled forward, gripping over an edge. Very pale gray-white skin with faint bluish veins, thin bony fingers, long slightly dirty nails, skin wet with water droplets, a few strands of long wet black hair draped over the wrist. The forearm extends straight down to the bottom edge of the image, with the torn sleeve of a dirty white dress at the bottom. The hand sits in the upper third of the image. Cool dim lighting from above. Photorealistic horror, cinematic. Isolated on a transparent background (or plain solid #00FF00 green). Vertical 1:2. No text.
+View from directly behind and slightly above a female ghost crawling forward on all fours on a dark floor, toward a faint glowing rectangle of light far ahead. Show ONLY her upper body from behind: the back of her head, her shoulders and upper back, and both arms. Her very long, wet, straight black hair completely covers her head and spreads down over her back and shoulders; no face visible. She wears a dirty, torn, off-white long dress. Thin, very pale gray-white arms with bony fingers and long dark nails. Her RIGHT arm is stretched forward with the hand flat on the floor, fingers spread and clawing; her LEFT hand is planted closer, beside her shoulder. Elbows bent outward like a crawling spider. Cold blue-white light coming from ahead, rim-lighting her shoulders and hair, the rest in deep shadow. Her shoulders are centered horizontally, at about 40% from the top of the image, and her shoulders span about 40% of the image width. The bottom of her back is cut off by the bottom edge. Photorealistic horror, cinematic, film grain. Isolated on a transparent background (or plain solid #00FF00 green). Square 1:1. No text, no floor, no TV.
 ```
 
-## 7. 怨霊の手・伸ばす → hand_reach.png（6番の画像を添付）
+## 7. 怨霊・這う（反対の手）→ ghost_crawl2.png（6番の画像を添付）
 
 ```
-The same pale wet ghost RIGHT hand and forearm as in the attached image, with the same skin, nails, wet hair strands and white sleeve. Now the hand is stretched forward and flat, palm down, fingers spread and reaching ahead as if crawling onto the floor. Same first-person view from above and behind, same lighting, hand in the upper third, forearm reaching to the bottom edge. Photorealistic. Isolated on a transparent background (or plain solid #00FF00 green). Vertical 1:2. No text.
+The same ghost as in the attached image, with the same hair, dress, arms and lighting, from the same camera angle and framing. Now her LEFT arm is stretched forward with the hand flat on the floor, and her RIGHT hand is planted closer, beside her shoulder. Shoulders stay in exactly the same position and size in the image. Photorealistic. Isolated on a transparent background (or plain solid #00FF00 green). Square 1:1. No text.
+```
+
+## 7b. 怨霊・もがく → ghost_stuck.png（6番の画像を添付）
+
+```
+The same ghost as in the attached image, with the same hair, dress, arms and lighting, from the same camera angle and framing. A paper ofuda talisman is stuck on the back of her head. She is writhing in pain: back arched, shoulders hunched, both hands clawing at the floor, hair thrashing. Shoulders stay in about the same position and size in the image. Photorealistic. Isolated on a transparent background (or plain solid #00FF00 green). Square 1:1. No text.
 ```
 
 ## 8. お札 → ofuda.png
@@ -85,5 +92,5 @@ Edit the attached image. Keep only the low wooden table and the magazines and re
 
 - **霊媒師の顔：** 実在の俳優などに似ていないか確認してください。似ていたら作り直した方が安全です。
 - **お札：** 読める実在の寺社名や経文が出ていたら作り直してください。
-- **手：** 右手になっているか確認してください。左手が出たら、`config.js` の `hands.imageSide` を `'left'` にすれば使えます。
+- **怨霊：** 顔が見えていないか、肩が画像の上から4割くらいの高さ・真ん中にあるか確認してください。ずれていたら `config.js` の `ghost.anchor` で両肩の真ん中の位置を合わせます。2枚目以降で左右の手が同じになっていたら作り直してください。
 - **位置合わせ：** 画像を置いたら `index.html?debug` で開き、目盛りを見ながら `config.js` の霊媒師の位置（`anchor`）と高さ（`height`）を合わせてください。テーブルで隠れる線（`clipY`）とお札が飛び出す位置（`ofudaFrom` など）もここで合わせます。
