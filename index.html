@@ -265,8 +265,10 @@
     holding = state === 'playing' && isHolding();
 
     updateOfuda(now, dt);
+    pullBack = Math.max(0, pullBack - dt * 3);
+    if (state === 'playing' && stuck) gauge = Math.max(0, gauge - STUCK_DRAIN * dt); // もがく間に奥へ引き戻される
     if (state === 'playing' && holding && !stuck) {
-      gauge += GAUGE_PER_SEC * dt;
+      gauge += GAUGE_PER_SEC * dt * (now < slowUntil ? SLOW_RATE : 1);
       crawlPhase += GAUGE_PER_SEC * dt * (Math.PI * 2 / 14); // 100%で約7回這う
       if (gauge >= 100) {
         const overshootMs = ((gauge - 100) / GAUGE_PER_SEC) * 1000;
@@ -1012,7 +1014,7 @@
   function drawGhost(now) {
     const [x, y0] = ghostScreen(pv.x, pv.y);
     const crawling = holding && !stuck;
-    const y = y0 - Math.abs(Math.sin(crawlPhase)) * H * 0.012;
+    const y = y0 - Math.abs(Math.sin(crawlPhase)) * H * 0.012 + pullBack * H * 0.07;
     const shake = stuck ? 0.3 + stuck.shake : 0;
     if (IMG.ghost_crawl) drawGhostImage(x, y, now, shake);
     else {
@@ -1205,6 +1207,20 @@
     ctx.font = `12px ${MINCHO}`;
     ctx.textBaseline = 'top';
     ctx.fillText(`第${'一二三四五六'[phaseIndex()]}段 ${PHASES[phaseIndex()].name}`, W / 2, H * 0.045 + Math.min(W, H) * 0.1 + 6);
+    // かすった：一瞬青白く光り、「かすり」と出る
+    if (grazeFx && now - grazeFx.at < 700) {
+      const k = (now - grazeFx.at) / 700;
+      const [gx, gy] = ghostTarget(pv.x, pv.y);
+      ctx.save();
+      ctx.globalAlpha = 1 - k;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      textGlow('かすり', gx + (grazeFx.x > pv.x ? 1 : -1) * H * 0.22, gy - k * H * 0.08, `bold ${Math.round(H * 0.06)}px ${MINCHO}`, '#bfe0ff', 14);
+      ctx.restore();
+    }
+    if (now < slowUntil && !stuck) {
+      ctx.fillStyle = `rgba(120,170,230,${0.08 + Math.sin(now / 50) * 0.03})`;
+      ctx.fillRect(0, 0, W, H);
+    }
     if (stuck) { drawStuckUI(now); return; }
     ctx.textBaseline = 'bottom';
     ctx.font = `14px ${MINCHO}`;
@@ -1228,7 +1244,7 @@
     ctx.textBaseline = 'middle';
     textGlow('這い出た', W / 2, H * 0.2, `bold ${Math.round(Math.min(W, H) * 0.08)}px ${MINCHO}`);
     textGlow(`${fmt(clearTime)}秒`, W / 2, H * 0.4, `bold ${Math.round(Math.min(W, H) * 0.15)}px ${MONO}`, '#eef3fa', 20);
-    textGlow(hits === 0 ? 'お札 0枚（完全回避）' : `お札 ${hits}枚`, W / 2, H * 0.58, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
+    textGlow(hits === 0 && grazes === 0 ? '完全回避' : `捕まった ${hits}回　かすり ${grazes}回`, W / 2, H * 0.58, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
     drawButton('もう一回', H * 0.78);
     ctx.globalAlpha = 1;
   }
@@ -1257,13 +1273,21 @@
   let stuck = null;          // 貼り付いている間の状態
   let freedAt = -1e9, freedRot = 0;
   let hits = 0;
+  let grazes = 0;
+  let grazeFx = null;            // かすった回数
+  let slowUntil = 0;         // かすった後、這う速さが落ちている時刻まで
+  let pullBack = 0;          // 捕まった瞬間に引き戻される演出（0〜1）
+  const GRAZE_W = 0.16;      // 当たり判定の外側、この幅までは「かすり」
+  const KNOCKBACK = 3;       // 捕まると這い出しゲージがこれだけ戻る（%）
+  const STUCK_DRAIN = 0.5;   // 捕まっている間、毎秒これだけゲージが戻る（%）
+  const SLOW_RATE = 0.3;     // かすった直後の這う速さ（通常＝1）
   const swipes = new Map();  // pointerId → スワイプ開始位置
 
   function phaseIndex() { return Math.min(PHASES.length - 1, Math.floor(gauge / (100 / PHASES.length))); }
 
   function resetOfuda(now) {
     player = { x: 0, y: 0 }; pv = { x: 0, y: 0 };
-    ofudas = []; launchQueue = []; stuck = null; hits = 0; curveNext = true;
+    ofudas = []; launchQueue = []; stuck = null; hits = 0; grazes = 0; slowUntil = 0; pullBack = 0; curveNext = true;
     nextThrowAt = now + FIRST_THROW_MS; windupUntil = 0; lastReleaseAt = -1e9; freedAt = -1e9; spellUntil = 0;
   }
 
@@ -1354,7 +1378,7 @@
     const out = [{ x: player.x, y: 0 }];
     const cands = [];
     for (let x = -1; x <= 1.001; x += 0.25) {
-      if (Math.abs(x - gap) < HIT_R.x + 0.22) continue;
+      if (Math.abs(x - gap) < HIT_R.x + GRAZE_W + 0.25) continue; // かすらずに抜けられる幅を残す
       if (Math.abs(x - player.x) < 0.45) continue;
       cands.push(x);
     }
@@ -1420,7 +1444,7 @@
         const gap = pickGap();
         const ts = [];
         for (let x = -1; x <= 1.001; x += 0.25) {
-          if (Math.abs(x - gap) < WALL_R.x + 0.17) continue;
+          if (Math.abs(x - gap) < WALL_R.x + GRAZE_W + 0.17) continue;
           ts.push({ x, y: -0.45 }, { x, y: 0.25 });
         }
         ts.forEach((c, i) => launch(now + i * 35, { kind: 'wall', cell: c, t0: now + i * 35, flight: 1500, from: circleFrom(i, ts.length) }));
@@ -1479,14 +1503,28 @@
         o.done = true;
         if (hitTest(o)) {
           o.hit = true;
-          hits++;
-          if (stuck) stuck.need += 3;
-          else stuck = { taps: 0, need: ph.taps, at: now, shake: 1, rot: rand(-0.25, 0.25) };
+          // 捕まるたびに引き戻され、振り払いに必要な連打も増えていく
+          // 同時に何枚当たっても、引き戻しは捕まった瞬間の1回だけ
+          if (stuck) stuck.need += 1;
+          else {
+            hits++;
+            gauge = Math.max(0, gauge - KNOCKBACK);
+            pullBack = 1;
+            stuck = { taps: 0, need: ph.taps + Math.min(6, hits - 1), at: now, shake: 1, rot: rand(-0.25, 0.25) };
+          }
           sfx('hit');
           glitchUntil = now + 220;
           glitchSlices = [{ y: rand(0, H * 0.5), h: H * 0.2, dx: rand(-30, 30) }, { y: rand(H * 0.5, H), h: H * 0.15, dx: rand(-30, 30) }];
         } else {
-          sfx('pass');
+          // ぎりぎりでよけると、かすって少しのあいだ動きが鈍る（近いほど長い）
+          const r = o.kind === 'wall' ? WALL_R : HIT_R;
+          const d = Math.abs(player.x - o.cx) - r.x;
+          if (d < GRAZE_W) {
+            grazes++;
+            slowUntil = Math.max(slowUntil, now + lerp(700, 250, d / GRAZE_W));
+            grazeFx = { at: now, x: o.cx };
+            sfx('hit');
+          } else sfx('pass');
         }
       }
     }
@@ -1873,7 +1911,7 @@
     requestAnimationFrame(loop);
   }
   // テスト・調整用（?debug のときだけ）
-  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; }, get view() { return view; }, get pv() { return pv; } };
+  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get grazes() { return grazes; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; }, get view() { return view; }, get pv() { return pv; } };
   resize();
   requestAnimationFrame(loop);
 })();
