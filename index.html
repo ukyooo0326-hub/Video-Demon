@@ -265,11 +265,9 @@
     holding = state === 'playing' && isHolding();
 
     updateOfuda(now, dt);
-    pullBack = Math.max(0, pullBack - dt * 3);
-    if (state === 'playing' && stuck) gauge = Math.max(0, gauge - STUCK_DRAIN * dt); // もがく間に奥へ引き戻される
     if (state === 'playing' && holding && !stuck) {
-      gauge += GAUGE_PER_SEC * dt * (now < slowUntil ? SLOW_RATE : 1);
-      crawlPhase += GAUGE_PER_SEC * dt * (Math.PI * 2 / 14); // 100%で約7回這う
+      gauge += GAUGE_PER_SEC * dt * crawlRate(now);
+      crawlPhase += GAUGE_PER_SEC * dt * crawlRate(now) * (Math.PI * 2 / 14); // 100%で約7回這う
       if (gauge >= 100) {
         const overshootMs = ((gauge - 100) / GAUGE_PER_SEC) * 1000;
         finishGame(now - overshootMs);
@@ -1014,7 +1012,7 @@
   function drawGhost(now) {
     const [x, y0] = ghostScreen(pv.x, pv.y);
     const crawling = holding && !stuck;
-    const y = y0 - Math.abs(Math.sin(crawlPhase)) * H * 0.012 + pullBack * H * 0.07;
+    const y = y0 - Math.abs(Math.sin(crawlPhase)) * H * 0.012;
     const shake = stuck ? 0.3 + stuck.shake : 0;
     if (IMG.ghost_crawl) drawGhostImage(x, y, now, shake);
     else {
@@ -1196,7 +1194,7 @@
     ctx.fillRect(x, y, bw, bh);
     ctx.shadowColor = 'rgba(160,200,255,0.9)';
     ctx.shadowBlur = 10;
-    ctx.fillStyle = '#cfe0f7';
+    ctx.fillStyle = crawlRate(now) < 0.98 ? '#d9a9a0' : '#cfe0f7';
     ctx.fillRect(x, y, bw * (gauge / 100), bh);
     ctx.shadowBlur = 0;
     ctx.fillStyle = 'rgba(220,230,245,0.75)';
@@ -1207,19 +1205,16 @@
     ctx.font = `12px ${MINCHO}`;
     ctx.textBaseline = 'top';
     ctx.fillText(`第${'一二三四五六'[phaseIndex()]}段 ${PHASES[phaseIndex()].name}`, W / 2, H * 0.045 + Math.min(W, H) * 0.1 + 6);
-    // かすった：一瞬青白く光り、「かすり」と出る
-    if (grazeFx && now - grazeFx.at < 700) {
-      const k = (now - grazeFx.at) / 700;
-      const [gx, gy] = ghostTarget(pv.x, pv.y);
+    // 振りほどいた直後：消耗して這うのが遅い
+    const rate = crawlRate(now);
+    if (rate < 0.98 && !stuck) {
       ctx.save();
-      ctx.globalAlpha = 1 - k;
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      textGlow('かすり', gx + (grazeFx.x > pv.x ? 1 : -1) * H * 0.22, gy - k * H * 0.08, `bold ${Math.round(H * 0.06)}px ${MINCHO}`, '#bfe0ff', 14);
+      ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      ctx.globalAlpha = (1 - rate) / (1 - TIRED_RATE) * (0.6 + Math.sin(now / 160) * 0.2);
+      ctx.fillStyle = '#ffcfc4';
+      ctx.font = `bold 13px ${MINCHO}`;
+      ctx.fillText('消耗…', x + bw * (gauge / 100), y - 4);
       ctx.restore();
-    }
-    if (now < slowUntil && !stuck) {
-      ctx.fillStyle = `rgba(120,170,230,${0.08 + Math.sin(now / 50) * 0.03})`;
-      ctx.fillRect(0, 0, W, H);
     }
     if (stuck) { drawStuckUI(now); return; }
     ctx.textBaseline = 'bottom';
@@ -1244,7 +1239,7 @@
     ctx.textBaseline = 'middle';
     textGlow('這い出た', W / 2, H * 0.2, `bold ${Math.round(Math.min(W, H) * 0.08)}px ${MINCHO}`);
     textGlow(`${fmt(clearTime)}秒`, W / 2, H * 0.4, `bold ${Math.round(Math.min(W, H) * 0.15)}px ${MONO}`, '#eef3fa', 20);
-    textGlow(hits === 0 && grazes === 0 ? '完全回避' : `捕まった ${hits}回　かすり ${grazes}回`, W / 2, H * 0.58, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
+    textGlow(hits === 0 ? 'お札 0枚（完全回避）' : `捕まった ${hits}回`, W / 2, H * 0.58, `${Math.round(Math.min(W, H) * 0.05)}px ${MINCHO}`, '#d8e2ef', 8);
     drawButton('もう一回', H * 0.78);
     ctx.globalAlpha = 1;
   }
@@ -1256,12 +1251,12 @@
   // 這い出しゲージで6段階に分かれ、段階ごとに攻撃の種類が変わる。
   const PHASES = [
     // interval: 攻撃の間隔(秒) / windup: 予兆の長さ(ms) / taps: 振り払いに必要な連打数
-    { name: '片手',     interval: 2.6, windup: 450, taps: 8 },  // 1: 片手で単調に投げる
-    { name: '曲がる札', interval: 2.3, windup: 400, taps: 9 },  // 2: 速い札と、回転しながら曲がる遅い札
-    { name: '両手',     interval: 2.5, windup: 400, taps: 10 }, // 3: 両手で続けて投げる
-    { name: '瞬間移動', interval: 2.4, windup: 400, taps: 11 }, // 4: 投げた札が消えて目の前に現れる
-    { name: '術',       interval: 2.6, windup: 650, taps: 12 }, // 5: 術で複数枚を同時に飛ばす
-    { name: '包囲',     interval: 2.9, windup: 750, taps: 13 }, // 6: 1マスだけ空けて他を全部埋める
+    { name: '片手',     interval: 2.6, windup: 450, taps: 18 },  // 1: 片手で単調に投げる
+    { name: '曲がる札', interval: 2.3, windup: 400, taps: 20 },  // 2: 速い札と、回転しながら曲がる遅い札
+    { name: '両手',     interval: 2.5, windup: 400, taps: 22 }, // 3: 両手で続けて投げる
+    { name: '瞬間移動', interval: 2.4, windup: 400, taps: 24 }, // 4: 投げた札が消えて目の前に現れる
+    { name: '術',       interval: 2.6, windup: 650, taps: 26 }, // 5: 術で複数枚を同時に飛ばす
+    { name: '包囲',     interval: 2.9, windup: 750, taps: 28 }, // 6: 1マスだけ空けて他を全部埋める
   ];
   const FIRST_THROW_MS = 1600;
 
@@ -1273,21 +1268,20 @@
   let stuck = null;          // 貼り付いている間の状態
   let freedAt = -1e9, freedRot = 0;
   let hits = 0;
-  let grazes = 0;
-  let grazeFx = null;            // かすった回数
-  let slowUntil = 0;         // かすった後、這う速さが落ちている時刻まで
-  let pullBack = 0;          // 捕まった瞬間に引き戻される演出（0〜1）
-  const GRAZE_W = 0.16;      // 当たり判定の外側、この幅までは「かすり」
-  const KNOCKBACK = 3;       // 捕まると這い出しゲージがこれだけ戻る（%）
-  const STUCK_DRAIN = 0.5;   // 捕まっている間、毎秒これだけゲージが戻る（%）
-  const SLOW_RATE = 0.3;     // かすった直後の這う速さ（通常＝1）
+  let tiredAt = -1e9;        // 振りほどいた時刻（ここから体力が戻るまで這う速さが落ちる）
+  const TIRED_RATE = 0.4;    // 振りほどいた直後の這う速さ（通常＝1）。横移動の速さは変わらない
+  const TIRED_MS = 3000;     // 這う速さが元に戻るまでの時間
+  function crawlRate(now) {
+    const k = clamp((now - tiredAt) / TIRED_MS, 0, 1);
+    return lerp(TIRED_RATE, 1, k * k);
+  }
   const swipes = new Map();  // pointerId → スワイプ開始位置
 
   function phaseIndex() { return Math.min(PHASES.length - 1, Math.floor(gauge / (100 / PHASES.length))); }
 
   function resetOfuda(now) {
     player = { x: 0, y: 0 }; pv = { x: 0, y: 0 };
-    ofudas = []; launchQueue = []; stuck = null; hits = 0; grazes = 0; slowUntil = 0; pullBack = 0; curveNext = true;
+    ofudas = []; launchQueue = []; stuck = null; hits = 0; tiredAt = -1e9; curveNext = true;
     nextThrowAt = now + FIRST_THROW_MS; windupUntil = 0; lastReleaseAt = -1e9; freedAt = -1e9; spellUntil = 0;
   }
 
@@ -1324,7 +1318,7 @@
     stuck.shake = 1;
     sfx('tap');
     if (stuck.taps >= stuck.need) {
-      freedAt = now; freedRot = stuck.rot;
+      freedAt = now; tiredAt = now; freedRot = stuck.rot;
       stuck = null;
       sfx('free');
       nextThrowAt = Math.max(nextThrowAt, now + 1200);
@@ -1378,7 +1372,7 @@
     const out = [{ x: player.x, y: 0 }];
     const cands = [];
     for (let x = -1; x <= 1.001; x += 0.25) {
-      if (Math.abs(x - gap) < HIT_R.x + GRAZE_W + 0.25) continue; // かすらずに抜けられる幅を残す
+      if (Math.abs(x - gap) < HIT_R.x + 0.3) continue;
       if (Math.abs(x - player.x) < 0.45) continue;
       cands.push(x);
     }
@@ -1444,7 +1438,7 @@
         const gap = pickGap();
         const ts = [];
         for (let x = -1; x <= 1.001; x += 0.25) {
-          if (Math.abs(x - gap) < WALL_R.x + GRAZE_W + 0.17) continue;
+          if (Math.abs(x - gap) < WALL_R.x + 0.25) continue;
           ts.push({ x, y: -0.45 }, { x, y: 0.25 });
         }
         ts.forEach((c, i) => launch(now + i * 35, { kind: 'wall', cell: c, t0: now + i * 35, flight: 1500, from: circleFrom(i, ts.length) }));
@@ -1486,6 +1480,7 @@
       return false;
     });
 
+    let caughtNow = false;
     for (const o of ofudas) {
       const t = (now - o.t0) / o.flight;
       // 曲がる札：途中で今いるマスへ曲がってくる
@@ -1504,29 +1499,27 @@
         if (hitTest(o)) {
           o.hit = true;
           // 捕まるたびに引き戻され、振り払いに必要な連打も増えていく
-          // 同時に何枚当たっても、引き戻しは捕まった瞬間の1回だけ
-          if (stuck) stuck.need += 1;
+          // 何枚でも当たった分だけ重なって貼り付き、連打数もその分増える
+          hits++;
+          if (stuck) { stuck.need += ph.taps; stuck.count++; stuck.shake = 1; }
           else {
-            hits++;
-            gauge = Math.max(0, gauge - KNOCKBACK);
-            pullBack = 1;
-            stuck = { taps: 0, need: ph.taps + Math.min(6, hits - 1), at: now, shake: 1, rot: rand(-0.25, 0.25) };
+            stuck = { taps: 0, need: ph.taps, count: 1, at: now, shake: 1, rot: rand(-0.25, 0.25) };
+            caughtNow = true;
           }
           sfx('hit');
           glitchUntil = now + 220;
           glitchSlices = [{ y: rand(0, H * 0.5), h: H * 0.2, dx: rand(-30, 30) }, { y: rand(H * 0.5, H), h: H * 0.15, dx: rand(-30, 30) }];
         } else {
-          // ぎりぎりでよけると、かすって少しのあいだ動きが鈍る（近いほど長い）
-          const r = o.kind === 'wall' ? WALL_R : HIT_R;
-          const d = Math.abs(player.x - o.cx) - r.x;
-          if (d < GRAZE_W) {
-            grazes++;
-            slowUntil = Math.max(slowUntil, now + lerp(700, 250, d / GRAZE_W));
-            grazeFx = { at: now, x: o.cx };
-            sfx('hit');
-          } else sfx('pass');
+          sfx('pass');
         }
       }
+    }
+    // 捕まっている間は新しい攻撃をしない：振りかぶり中のもの・続けて投げる予定のものを取り消す
+    // （すでに飛んでいるお札はそのまま。捕まっている間に当たれば重なって貼り付く）
+    if (caughtNow) {
+      windupUntil = 0;
+      spellUntil = 0;
+      launchQueue = [];
     }
     ofudas = ofudas.filter((o) => !o.hit && (now - o.t0) / o.flight < 1.35);
   }
@@ -1701,6 +1694,11 @@
       ctx.save();
       ctx.shadowColor = 'rgba(255,60,30,0.8)';
       ctx.shadowBlur = 24;
+      // 重なって貼り付いた分（奥から順に、少しずつずらして）
+      for (let i = Math.min(stuck.count, 5) - 1; i >= 1; i--) {
+        const a = i * 2.4;
+        drawOfudaShape(hx + sx + (i % 2 ? -1 : 1) * SH * (0.3 + i * 0.06), hy + sy + Math.sin(a) * SH * 0.12, SH * 0.95, stuck.rot + (i % 2 ? -0.5 : 0.5));
+      }
       drawOfudaShape(hx + sx, hy + sy, SH, stuck.rot + stuck.shake * 0.04);
       ctx.restore();
       // 連打するほど破れ目が増える
@@ -1747,7 +1745,8 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const s = 1 + stuck.shake * 0.08;
-    textGlow(isTouch ? 'タップ連打で振り払え' : 'スペース連打で振り払え', W / 2, H * 0.8, `bold ${Math.round(20 * s)}px ${MINCHO}`, '#ffd9d0', 16);
+    const more = stuck.count > 1 ? `（${stuck.count}枚）` : '';
+    textGlow((isTouch ? 'タップ連打で振り払え' : 'スペース連打で振り払え') + more, W / 2, H * 0.8, `bold ${Math.round(20 * s)}px ${MINCHO}`, '#ffd9d0', 16);
     const bw = Math.min(W * 0.3, 220), x = (W - bw) / 2, y = H * 0.8 + 16;
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(x - 2, y - 2, bw + 4, 10);
     ctx.fillStyle = '#ff7a5c'; ctx.fillRect(x, y, bw * (stuck.taps / stuck.need), 6);
@@ -1911,7 +1910,7 @@
     requestAnimationFrame(loop);
   }
   // テスト・調整用（?debug のときだけ）
-  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get grazes() { return grazes; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; }, get view() { return view; }, get pv() { return pv; } };
+  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; }, get view() { return view; }, get pv() { return pv; } };
   resize();
   requestAnimationFrame(loop);
 })();
