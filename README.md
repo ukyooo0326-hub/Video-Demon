@@ -10,7 +10,7 @@ PCは ← → （A D）でよけ、捕まったらスペース連打。
 
 | 設定名 | ファイル（初期値） | 内容 |
 |---|---|---|
-| background | assets/room.jpg | 和室＋ブラウン管のフチ。人物は写っていないもの。2048×1152 |
+| background | assets/room.jpg | 画面越しに見える和室。人物・テレビの枠は写っていないもの。外周は切れて見えない。2048×1152 |
 | exorcist.poses.idle | assets/exorcist_idle.png | 霊媒師・待機（お札を構える）。背景透明 |
 | exorcist.poses.panic | assets/exorcist_panic.png | 霊媒師・ゲージ後半（焦る）。無ければ idle のまま |
 | exorcist.poses.throw | assets/exorcist_throw.png | 霊媒師・お札を投げる瞬間（妨害の実装で使う） |
