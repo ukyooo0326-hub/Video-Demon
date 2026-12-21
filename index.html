@@ -169,7 +169,7 @@
   }
 
   // ===== ゲーム進行 =====
-  function isHolding() { return activePointers.size > 0 || spaceDown; }
+  function isHolding() { return true; } // 進行はオート（捕まっている間だけ止まる）
 
   function startGame() {
     state = 'playing';
@@ -206,9 +206,9 @@
     if (H > W) return; // 縦向きのときは操作しない
     if (state === 'playing') {
       if (stuck) tapFree(performance.now());
-      // 画面の左半分＝バーチャルスティック、右半分＝這う（長押し）・連打
-      if (px < W * 0.5 && !stick) stick = { id: e.pointerId, ox: px, oy: py, x: px, y: py };
-      else activePointers.add(e.pointerId);
+      // 画面のどこでも：指を左右にスライドしてよける／捕まったらタップ連打
+      activePointers.add(e.pointerId);
+      if (!stick) stick = { id: e.pointerId, ox: px, oy: py, x: px, y: py, p0: player.x };
     } else if (inRect(buttonRect, px, py) && assetsPending === 0) {
       if (state === 'clear' && performance.now() - clearAt < 900) return; // 演出中は無視
       if (isTouch) tryLandscapeFullscreen();
@@ -260,8 +260,8 @@
 
   // ===== 更新 =====
   function update(now) {
-    const dt = (now - lastFrame) / 1000; // 経過時間ベース（フレームレート非依存）
-    lastFrame = now;
+    const dt = Math.max(0, now - lastFrame) / 1000; // 経過時間ベース（フレームレート非依存）
+    lastFrame = Math.max(lastFrame, now);
     holding = state === 'playing' && isHolding();
 
     updateOfuda(now, dt);
@@ -760,7 +760,7 @@
     const ox0 = (W - REF_W * s0) / 2, oy0 = (H - REF_H * s0) / 2;
     // テレビの中の世界の奥から、画面（部屋）へ近づいていく
     // テレビ画面の横幅 ÷ 幽霊の肩幅（見た目）。奥では小さく、這い出る直前で約3倍
-    const k = Math.pow(g, 1.4);
+    const k = Math.pow(clamp(g, 0, 1), 1.4);
     const ghostW = H * 0.41;
     const glassW = (GLASS.x1 - GLASS.x0) * s0;
     const ratio = lerp(TV_RATIO.start, TV_RATIO.end, k);
@@ -1171,10 +1171,12 @@
       return;
     }
     drawButton('這い出る', H * 0.55, bx);
-    ctx.fillStyle = 'rgba(210,222,240,0.6)';
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.beginPath(); ctx.roundRect(bx - 110, H * 0.55 + 36, 220, 42, 8); ctx.fill();
+    ctx.fillStyle = 'rgba(210,222,240,0.8)';
     ctx.font = `13px sans-serif`;
-    ctx.fillText(isTouch ? '右：長押しで這い出る' : 'スペース：長押しで這い出る', bx, H * 0.55 + 48);
-    ctx.fillText(isTouch ? '左：スティックでお札をよける' : '矢印キー：お札をよける', bx, H * 0.55 + 66);
+    ctx.fillText(isTouch ? '左右にスライド：お札をよける' : '← →：お札をよける', bx, H * 0.55 + 48);
+    ctx.fillText(isTouch ? '捕まったら：タップ連打' : '捕まったら：スペース連打', bx, H * 0.55 + 66);
   }
 
   function drawPlayUI(now) {
@@ -1206,12 +1208,12 @@
     if (stuck) { drawStuckUI(now); return; }
     ctx.textBaseline = 'bottom';
     ctx.font = `14px ${MINCHO}`;
-    if (!holding) {
-      ctx.fillStyle = `rgba(220,230,245,${0.45 + Math.sin(now / 300) * 0.2})`;
-      ctx.fillText(isTouch ? '右を長押しで這い出る' : 'スペース長押しで這い出る', W / 2, y - 12);
+    if (now - startTime < 6000 && !isTouch) {
+      ctx.fillStyle = 'rgba(220,230,245,0.55)';
+      ctx.fillText('← → でお札をよける', W / 2, y - 12);
     } else if (now - startTime < 6000) {
       ctx.fillStyle = 'rgba(220,230,245,0.55)';
-      ctx.fillText(isTouch ? '左で動いてお札をよける' : '矢印キーでお札をよける', W / 2, y - 12);
+      ctx.fillText('左右にスライドしてよける', W / 2, H * 0.62);
     }
   }
 
@@ -1232,7 +1234,7 @@
   }
 
   // ===== お札の妨害 =====
-  // 自分の位置は x, y とも -1〜1 の範囲を自由に動く（押したまま指を動かす／矢印キー・WASD）。
+  // 自分の位置は x だけが -1〜1 の範囲を動く（左側を左右にスライド／← → ・A D）。y は常に 0。
   // お札は「放たれた瞬間に自分がいた位置」を狙う。届くまでに当たり判定の外へ逃げれば回避。
   // 当たると貼り付いて動けなくなり（ゲージも止まる）、連打で振り払う。
   // 這い出しゲージで6段階に分かれ、段階ごとに攻撃の種類が変わる。
@@ -1265,29 +1267,31 @@
     nextThrowAt = now + FIRST_THROW_MS; windupUntil = 0; lastReleaseAt = -1e9; freedAt = -1e9; spellUntil = 0;
   }
 
-  const MOVE_KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1], KeyA: [-1, 0], KeyD: [1, 0], KeyW: [0, -1], KeyS: [0, 1] };
+  const MOVE_KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], KeyA: [-1, 0], KeyD: [1, 0] };
   const moveKeys = new Set();
   const KEY_SPEED = 2.6;     // キーでの移動速度（範囲の幅 2 を約0.8秒で横断）
   const HIT_R = { x: 0.36, y: 0.5 };   // お札の当たり判定（楕円の半径）
-  const WALL_R = { x: 0.72, y: 0.72 }; // 包囲のお札は大きめ（隙間に隠れられないように）
+  const WALL_R = { x: 0.3, y: 0.72 };  // 包囲のお札（並べる間隔が狭いので、すき間なく埋まる）
 
-  // バーチャルスティック（画面左半分のどこに触れてもそこが中心になる）
+  // 左右スライド：画面左半分に触れて、指を左右に動かした分だけ幽霊が動く（速さには上限あり）
   let stick = null, isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
-  function stickRadius() { return H * 0.13; }
-  function stickVector() {
-    if (!stick) return [0, 0];
-    const R = stickRadius();
-    let dx = (stick.x - stick.ox) / R, dy = (stick.y - stick.oy) / R;
-    const len = Math.hypot(dx, dy);
-    if (len < 0.12) return [0, 0];
-    if (len > 1) { dx /= len; dy /= len; }
-    return [dx, dy];
+  const SLIDE_SPEED = 3.4;            // スライドで動ける最大の速さ
+  function slidePx() { return W * 0.16; } // 指をこれだけ動かすと幽霊が範囲の半分（1）動く
+  function slideTarget() {
+    if (!stick) return null;
+    let t = stick.p0 + (stick.x - stick.ox) / slidePx();
+    // 端を越えて指を動かしたら基準をずらし、戻すとすぐ反応するようにする
+    if (t > 1 || t < -1) {
+      const c = clamp(t, -1, 1);
+      stick.ox += (t - c) * slidePx();
+      t = c;
+    }
+    return t;
   }
 
   function hitTest(o) {
     const r = o.kind === 'wall' ? WALL_R : HIT_R;
-    const dx = (player.x - o.cx) / r.x, dy = (player.y - o.cy) / r.y;
-    return dx * dx + dy * dy < 1;
+    return Math.abs(player.x - o.cx) < r.x;
   }
 
   function tapFree(now) {
@@ -1304,61 +1308,60 @@
   }
 
   function movePlayerByKeys(dt) {
-    if (state !== 'playing' || stuck) return;
-    let vx = 0, vy = 0;
-    moveKeys.forEach((k) => { vx += MOVE_KEYS[k][0]; vy += MOVE_KEYS[k][1]; });
-    const len = Math.hypot(vx, vy);
-    if (len) { vx /= len; vy /= len; }
-    const [sx, sy] = stickVector();
-    vx = clamp(vx + sx, -1, 1); vy = clamp(vy + sy, -1, 1);
+    if (state !== 'playing') return;
+    if (stuck) { if (stick) { stick.ox = stick.x; stick.p0 = player.x; } return; }
+    let vx = 0;
+    moveKeys.forEach((k) => { vx += MOVE_KEYS[k][0]; });
+    vx = clamp(vx, -1, 1);
     player.x = clamp(player.x + vx * KEY_SPEED * dt, -1, 1);
-    player.y = clamp(player.y + vy * KEY_SPEED * dt, -1, 1);
+    const t = slideTarget();
+    if (t !== null) {
+      const d = t - player.x, m = SLIDE_SPEED * dt;
+      player.x += clamp(d, -m, m);
+    }
+    player.y = 0;
   }
 
-  // タッチ操作のボタン表示（左：スティック、右：這うボタン）
+  // タッチ操作の表示（左：左右スライドの帯、右：這うボタン）
   function drawControls(now) {
     if (!isTouch) return;
-    const R = stickRadius();
     ctx.save();
-    // スティック
-    const bx = stick ? stick.ox : W * 0.12, by = stick ? stick.oy : H * 0.7;
-    ctx.globalAlpha = stick ? 0.8 : 0.4;
+    // スライドの帯（画面下）：今の位置をつまみで表す
+    const tw = Math.min(W * 0.5, 420), tx = (W - tw) / 2, th = H * 0.09, ty = H - 46 - 34 - th / 2;
+    ctx.globalAlpha = stuck ? 0.15 : stick ? 0.7 : 0.35;
     ctx.strokeStyle = 'rgba(220,230,245,0.7)'; ctx.lineWidth = 2;
     ctx.fillStyle = 'rgba(10,14,20,0.35)';
-    ctx.beginPath(); ctx.arc(bx, by, R, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    const [vx, vy] = stickVector();
-    ctx.fillStyle = 'rgba(220,230,245,0.6)';
-    ctx.beginPath(); ctx.arc(bx + vx * R, by + vy * R, R * 0.42, 0, Math.PI * 2); ctx.fill();
-    // 這うボタン（右）
-    const cx = W * 0.88, cy = H * 0.7, cr = H * 0.13;
-    const on = activePointers.size > 0;
-    ctx.globalAlpha = on ? 0.85 : 0.45;
-    ctx.fillStyle = stuck ? 'rgba(160,30,20,0.55)' : on ? 'rgba(160,190,230,0.35)' : 'rgba(10,14,20,0.35)';
-    ctx.beginPath(); ctx.arc(cx, cy, cr * (on ? 0.94 : 1), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.globalAlpha = 0.9;
+    ctx.beginPath(); ctx.roundRect(tx, ty - th / 2, tw, th, th / 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = 'rgba(220,230,245,0.75)';
+    ctx.font = `bold ${Math.round(th * 0.4)}px ${MINCHO}`;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#e3ebf6';
-    ctx.font = `bold ${Math.round(cr * 0.38)}px ${MINCHO}`;
-    ctx.fillText(stuck ? '連打' : '這う', cx, cy);
+    ctx.fillText('◀', tx + th * 0.5, ty); ctx.fillText('▶', tx + tw - th * 0.5, ty);
+    const kx = tx + th + (player.x + 1) / 2 * (tw - th * 2);
+    ctx.fillStyle = 'rgba(220,230,245,0.6)';
+    ctx.beginPath(); ctx.arc(kx, ty, th * 0.36, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
   }
 
-  function allCells() {
-    const cells = [];
-    for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) cells.push({ x, y });
-    return cells;
+  // 逃げ道：今の位置から少し離れた場所に1つ決める（動かないと届かないが、間に合う距離）
+  function pickGap() {
+    const cands = [];
+    for (let g = -0.85; g <= 0.851; g += 0.05) { const d = Math.abs(g - player.x); if (d > 0.55 && d < 1.3) cands.push(g); }
+    return cands[(Math.random() * cands.length) | 0];
   }
-  function dist(a, b) { return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
-
-  // 1枚目は自分の位置、2枚目以降はまわりに散らす。逃げ道の方向を1つ決めて、そこには投げない
+  // 1枚目は自分の位置、2枚目以降は左右に散らす。逃げ道には投げない
   function pickTargets(n) {
-    const out = [{ x: player.x, y: player.y }];
-    const escape = (Math.random() * 8) | 0;
-    const dirs = [0, 1, 2, 3, 4, 5, 6, 7].filter((d) => Math.min((d - escape + 8) % 8, (escape - d + 8) % 8) > 1);
-    dirs.sort(() => Math.random() - 0.5);
-    for (let i = 0; i < n - 1 && i < dirs.length; i++) {
-      const a = dirs[i] * Math.PI / 4;
-      out.push({ x: clamp(player.x + Math.cos(a) * 0.75, -1, 1), y: clamp(player.y + Math.sin(a) * 0.75, -1, 1) });
+    const gap = pickGap();
+    const out = [{ x: player.x, y: 0 }];
+    const cands = [];
+    for (let x = -1; x <= 1.001; x += 0.25) {
+      if (Math.abs(x - gap) < HIT_R.x + 0.22) continue;
+      if (Math.abs(x - player.x) < 0.45) continue;
+      cands.push(x);
+    }
+    cands.sort(() => Math.random() - 0.5);
+    for (const x of cands) {
+      if (out.length >= n) break;
+      if (out.every((o) => Math.abs(o.x - x) > 0.4)) out.push({ x, y: rand(-0.5, 0.2) });
     }
     return out;
   }
@@ -1413,10 +1416,13 @@
         release(now, 'spell');
         break;
       }
-      case 5: { // 包囲：1マスだけ空けて他を全部埋める（空きは2手以内で届くマス）
-        const safes = allCells().filter((c) => { const d = Math.hypot(c.x - player.x, c.y - player.y); return d > 0.6 && d < 1.6; });
-        const safe = safes[(Math.random() * safes.length) | 0];
-        const ts = allCells().filter((c) => !(c.x === safe.x && c.y === safe.y));
+      case 5: { // 包囲：1か所だけ空けて、ほかを全部お札で埋める（2段に並べる）
+        const gap = pickGap();
+        const ts = [];
+        for (let x = -1; x <= 1.001; x += 0.25) {
+          if (Math.abs(x - gap) < WALL_R.x + 0.17) continue;
+          ts.push({ x, y: -0.45 }, { x, y: 0.25 });
+        }
         ts.forEach((c, i) => launch(now + i * 35, { kind: 'wall', cell: c, t0: now + i * 35, flight: 1500, from: circleFrom(i, ts.length) }));
         spellUntil = now + 300;
         release(now, 'spell');
@@ -1703,7 +1709,7 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const s = 1 + stuck.shake * 0.08;
-    textGlow('連打で振り払え', W / 2, H * 0.8, `bold ${Math.round(20 * s)}px ${MINCHO}`, '#ffd9d0', 16);
+    textGlow(isTouch ? 'タップ連打で振り払え' : 'スペース連打で振り払え', W / 2, H * 0.8, `bold ${Math.round(20 * s)}px ${MINCHO}`, '#ffd9d0', 16);
     const bw = Math.min(W * 0.3, 220), x = (W - bw) / 2, y = H * 0.8 + 16;
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(x - 2, y - 2, bw + 4, 10);
     ctx.fillStyle = '#ff7a5c'; ctx.fillRect(x, y, bw * (stuck.taps / stuck.need), 6);
@@ -1867,7 +1873,7 @@
     requestAnimationFrame(loop);
   }
   // テスト・調整用（?debug のときだけ）
-  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; } };
+  if (DEBUG) window.__tv = { get player() { return player; }, get ofudas() { return ofudas; }, get stuck() { return stuck; }, get hits() { return hits; }, get state() { return state; }, get clearTime() { return clearTime; }, get phase() { return phaseIndex(); }, get windup() { return windupUntil > 0; }, get view() { return view; }, get pv() { return pv; } };
   resize();
   requestAnimationFrame(loop);
 })();
